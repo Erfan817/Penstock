@@ -233,7 +233,7 @@ java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar --spri
 
 ADR-0012 已将账务权威迁移至 PostgreSQL。§3.2 中 Redis 余额快照、预扣 TTL 和 Stream 财务持久化配置是旧草案，当前账务组件不读取这些配置，也不提供账务 FAIL_OPEN。
 
-当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V4，真实测试已使用 Flyway 验证 V1 升级到最新版本、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
+当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V5，真实测试已使用 Flyway 验证 V1 升级到最新版本、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
 
 V3 默认撤销 PUBLIC 的账务权限。部署时由迁移所有者执行 `deploy/billing-grants.sql`，通过 psql `-v runtime_role=... -v operator_role=...` 绑定已有角色的标识符。调用服务只能使用预扣、调用状态、检查点和结算函数，人工操作服务可开户、入账、恢复和处置 UNKNOWN，两者均不直接写表。事务入口固定 search_path 并用 SECURITY DEFINER 访问迁移所有者的表。生产账号不得拥有表、schema、超级用户、CREATEROLE 或迁移所有者成员关系。授权模板不清理既有额外权限，旧角色需另行审计。角色均为可信服务身份，最终用户租户授权和人工操作者审批仍由应用层负责。
 
@@ -251,6 +251,14 @@ V4 提供内部只读 `reconcileAccount` 与 `reconcilePage`，返回单条 SQL 
 新增生产依赖 Spring R2DBC 与 PostgreSQL R2DBC 驱动采用 Apache-2.0，驱动间接依赖 SCRAM 采用 BSD-2-Clause，根 POM 将 scram-client / scram-common 锁定 3.3 以修复 CVE-2026-53712。Testcontainers 为 MIT，JDBC 驱动为 BSD-2-Clause，二者仅用于真实存储测试，默认运行路径不引入 JDBC。许可证与漏洞仍以每次 SBOM 和扫描结果复核。
 
 当前实测限定于数据库持久目录完整的单主重启，不能推导主库永久丢失、异步副本提升或全地域故障时 RPO=0。未知提交结果使用同一操作号查询；DISPATCH 不得盲目重试后再次调用上游。UNKNOWN 保留冻结额并阻止租户新预扣及既有预扣的新 DISPATCH。V2 迁移新增内部 `resolve` 操作，需要操作者、稳定操作号、固定原因及证据摘要。SETTLE 只能使用不回退且不超过预扣上限的确认用量，WAIVE 明确豁免费用并保留已有用量，不伪造最终计数。任意 UNKNOWN 尚未处置时该租户仍禁止新调用。内部方法不执行管理员身份认证，不对 HTTP 开放，控制面必须先验证操作者权限并保存摘要对应的外部证据。收费链路必须另行验证内容输出前检查点、取消及正常结束前结算，不得据独立组件通过就启用收费。
+
+### 3.8 独立持久 Virtual Key 组件
+
+ADR-0015 与 V5 迁移增加持久凭据组件，当前不自动装配、不开放 HTTP 管理接口，也不替换开发入口访问 Key。构造器接收数据库连接工厂和外部注入的 32–1024 字节 pepper，超时固定 5 秒，无缓存。pepper 不写业务表或配置默认值，生产密钥注入、轮换、连接池与认证速率限制仍待接入。
+
+`deploy/billing-grants.sql` 还为运行服务授予 identity.lookup_key，为人工操作服务授予创建、禁用和暂停/恢复函数，不允许两个服务直接读取摘要表或写身份表。所有表均对 PUBLIC 关闭。操作账号需由受控管理服务持有，调用前必须完成管理员、租户和操作者权限校验。
+
+创建每次订阅生成一个新 Key，只返回一次创建结果，之后无法找回明文。若创建响应丢失，当前无法通过重试获得同一明文，后续控制面需要列出前缀、禁用孤儿 Key 再新建。禁用或暂停在提交后对下一次数据库鉴权可见，不会自动终止已鉴权的在途请求。空模型/协议白名单默认拒绝。数据库不可用、超时或返回未知状态均拒绝放行，不输出 SQL 或驱动异常细节。
 
 ## 4. 优雅停机与滚动发布
 

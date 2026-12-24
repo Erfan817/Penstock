@@ -17,4 +17,9 @@ GRANT EXECUTE ON FUNCTION billing.open_account(UUID), billing.add_credit(UUID, U
     billing.recover(INTEGER), billing.resolve_unknown(UUID, UUID, UUID, UUID, TEXT, TEXT, TEXT, BIGINT, BIGINT),
     billing.reconcile_accounts(UUID, INTEGER, UUID)
     TO :"operator_role";
+GRANT USAGE ON SCHEMA identity TO :"runtime_role", :"operator_role";
+GRANT EXECUTE ON FUNCTION identity.lookup_key(TEXT) TO :"runtime_role";
+GRANT EXECUTE ON FUNCTION identity.issue_key(UUID, UUID, UUID, TEXT, BYTEA, TEXT[], TEXT[], TIMESTAMPTZ),
+    identity.disable_key(UUID, UUID, UUID, UUID, BIGINT), identity.set_tenant_access(UUID, UUID, UUID, BOOLEAN)
+    TO :"operator_role";
 COMMIT;

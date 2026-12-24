@@ -45,7 +45,7 @@ class PostgresBillingLedgerIT {
     static void migrate() throws Exception {
         // Exercise a real V1 -> latest upgrade and retain checksummed schema history.
         assertThat(migrations("1").migrate().migrationsExecuted).isEqualTo(1);
-        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(4);
         migrations(null).validate();
         assertThat(migrations(null).migrate().migrationsExecuted).isZero();
         try (var connection = jdbc(); var statement = connection.createStatement()) {
@@ -120,7 +120,7 @@ class PostgresBillingLedgerIT {
                     .isInstanceOf(java.sql.SQLException.class);
             statement.execute("RESET ROLE");
             try (var result = statement.executeQuery("SELECT count(*) FROM public.flyway_schema_history WHERE success")) {
-                result.next(); assertThat(result.getInt(1)).isEqualTo(4);
+                result.next(); assertThat(result.getInt(1)).isEqualTo(5);
             }
         }
         migrations(null).validate();
@@ -178,6 +178,175 @@ class PostgresBillingLedgerIT {
         assertThat(operator.reconcileAccount(second).block().requiresAttention()).isTrue();
         ledger.recoverExpired(256).collectList().block();
         invariant(second);
+    }
+
+    @Test
+    void persistentKeysAuthenticateWithTenantModelAndProtocolAllowlist() throws Exception {
+        UUID tenant = funded(100), actor = UUID.randomUUID();
+        var pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var operator = keys("test_operator", OPERATOR_PASSWORD, pepper);
+        var runtime = keys("test_runtime", RUNTIME_PASSWORD, pepper);
+        var issued = operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of("model-a"), List.of(io.penstock.common.chat.Protocol.OPENAI), null)).block();
+        assertThat(issued.plainKey()).matches("sk-pen-[0-9a-f]{16}_[0-9a-f]{64}");
+        assertThat(issued.toString()).doesNotContain(issued.plainKey(), issued.keyPrefix());
+        var principal = runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model-a").block();
+        assertThat(principal.tenantId()).isEqualTo(tenant);
+        assertThat(principal.keyId()).isEqualTo(issued.keyId());
+        assertThat(principal.allowedModels()).containsExactly("model-a");
+        assertThat(principal.version()).isEqualTo(1);
+        gatewayError(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.ANTHROPIC, "model-a"),
+                io.penstock.common.error.GatewayErrorCode.PERMISSION_DENIED);
+        gatewayError(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model-b"),
+                io.penstock.common.error.GatewayErrorCode.PERMISSION_DENIED);
+        String wrong = issued.plainKey().substring(0, issued.plainKey().length()-1)
+                + (issued.plainKey().endsWith("a") ? "b" : "a");
+        gatewayError(runtime.authenticate(wrong, io.penstock.common.chat.Protocol.OPENAI, "model-a"),
+                io.penstock.common.error.GatewayErrorCode.AUTHENTICATION_FAILED);
+        var otherPepper = pepper.clone(); otherPepper[0] ^= 1;
+        gatewayError(keys("test_runtime", RUNTIME_PASSWORD, otherPepper).authenticate(issued.plainKey(),
+                io.penstock.common.chat.Protocol.OPENAI, "model-a"), io.penstock.common.error.GatewayErrorCode.AUTHENTICATION_FAILED);
+        gatewayError(runtime.authenticate("sk-pen-" + "0".repeat(16) + "_" + "0".repeat(64),
+                io.penstock.common.chat.Protocol.OPENAI, null), io.penstock.common.error.GatewayErrorCode.AUTHENTICATION_FAILED);
+        assertThat(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, null).block().allowedModels())
+                .containsExactly("model-a");
+        try (var connection = jdbc(); var statement = connection.prepareStatement(
+                "SELECT key_hash FROM identity.virtual_key WHERE key_id=?")) {
+            statement.setObject(1, issued.keyId());
+            try (var result = statement.executeQuery()) {
+                result.next();
+                var digest = java.security.MessageDigest.getInstance("SHA-256");
+                digest.update(issued.plainKey().getBytes(StandardCharsets.UTF_8));
+                assertThat(result.getBytes(1)).isEqualTo(digest.digest(pepper));
+            }
+        }
+    }
+
+    @Test
+    void disabledExpiredAndSuspendedKeysFailClosedAndAreAudited() throws Exception {
+        UUID tenant = funded(100), actor = UUID.randomUUID();
+        byte[] pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var operator = keys("test_operator", OPERATOR_PASSWORD, pepper);
+        var runtime = keys("test_runtime", RUNTIME_PASSWORD, pepper);
+        var command = new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of("model"), List.of(io.penstock.common.chat.Protocol.OPENAI), null);
+        var issued = operator.issue(command).block();
+        UUID suspend = UUID.randomUUID();
+        operator.setTenantEnabled(tenant, suspend, actor, false).block();
+        operator.setTenantEnabled(tenant, suspend, actor, false).block();
+        gatewayError(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model"),
+                io.penstock.common.error.GatewayErrorCode.PERMISSION_DENIED);
+        StepVerifier.create(operator.setTenantEnabled(tenant, suspend, actor, true))
+                .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+        operator.setTenantEnabled(tenant, UUID.randomUUID(), actor, true).block();
+        assertThat(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model").block()).isNotNull();
+        UUID disable = UUID.randomUUID();
+        operator.disable(tenant, issued.keyId(), disable, actor, 1).block();
+        operator.disable(tenant, issued.keyId(), disable, actor, 1).block();
+        StepVerifier.create(operator.disable(tenant, issued.keyId(), disable, actor, 2))
+                .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+        gatewayError(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model"),
+                io.penstock.common.error.GatewayErrorCode.KEY_DISABLED);
+        var expiring = operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of("model"), List.of(io.penstock.common.chat.Protocol.OPENAI), java.time.Instant.now().plusSeconds(600))).block();
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("UPDATE identity.virtual_key SET expires_at=clock_timestamp()-interval '1 second' WHERE key_id='" + expiring.keyId() + "'");
+            assertThatThrownBy(() -> statement.execute("DELETE FROM identity.audit WHERE tenant_id='" + tenant + "'"))
+                    .isInstanceOf(java.sql.SQLException.class);
+        }
+        gatewayError(runtime.authenticate(expiring.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model"),
+                io.penstock.common.error.GatewayErrorCode.KEY_EXPIRED);
+        StepVerifier.create(operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of("model"), List.of(io.penstock.common.chat.Protocol.OPENAI), java.time.Instant.now().minusSeconds(1))))
+                .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+    }
+
+    @Test
+    void emptyKeyPermissionsAndDatabaseRoleEscalationAreRejected() throws Exception {
+        UUID tenant = funded(100), actor = UUID.randomUUID();
+        var pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var operator = keys("test_operator", OPERATOR_PASSWORD, pepper);
+        var runtime = keys("test_runtime", RUNTIME_PASSWORD, pepper);
+        var issued = operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of(), List.of(io.penstock.common.chat.Protocol.OPENAI), null)).block();
+        gatewayError(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model"),
+                io.penstock.common.error.GatewayErrorCode.PERMISSION_DENIED);
+        var noProtocol = operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of("model"), List.of(), null)).block();
+        gatewayError(runtime.authenticate(noProtocol.plainKey(), io.penstock.common.chat.Protocol.OPENAI, null),
+                io.penstock.common.error.GatewayErrorCode.PERMISSION_DENIED);
+        StepVerifier.create(runtime.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of("model"), List.of(io.penstock.common.chat.Protocol.OPENAI), null)))
+                .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+        StepVerifier.create(runtime.disable(tenant, issued.keyId(), UUID.randomUUID(), actor, 1))
+                .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+        StepVerifier.create(runtime.setTenantEnabled(tenant, UUID.randomUUID(), actor, false))
+                .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+        gatewayError(operator.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, null),
+                io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+        for (String user : List.of("test_runtime", "test_operator")) {
+            try (var connection = jdbcAs(user, user.equals("test_runtime") ? RUNTIME_PASSWORD : OPERATOR_PASSWORD);
+                    var statement = connection.createStatement()) {
+                assertThatThrownBy(() -> statement.execute("SELECT key_hash FROM identity.virtual_key"))
+                        .isInstanceOf(java.sql.SQLException.class);
+                assertThatThrownBy(() -> statement.execute("UPDATE identity.virtual_key SET enabled=true"))
+                        .isInstanceOf(java.sql.SQLException.class);
+            }
+        }
+    }
+
+    @Test
+    void keyManagementRejectsCrossTenantChangesAndAuditFailuresRollBack() throws Exception {
+        UUID tenant = funded(100), other = funded(100), actor = UUID.randomUUID();
+        byte[] pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var operator = keys("test_operator", OPERATOR_PASSWORD, pepper);
+        var runtime = keys("test_runtime", RUNTIME_PASSWORD, pepper);
+        var issued = operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                List.of("model"), List.of(io.penstock.common.chat.Protocol.OPENAI), null)).block();
+        StepVerifier.create(operator.disable(other, issued.keyId(), UUID.randomUUID(), actor, 1))
+                .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+        assertThat(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model").block().tenantId())
+                .isEqualTo(tenant);
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("CREATE FUNCTION identity.test_reject_audit() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                    + "BEGIN RAISE EXCEPTION 'test audit failure'; END $$");
+            statement.execute("CREATE TRIGGER test_audit_failure BEFORE INSERT ON identity.audit FOR EACH ROW "
+                    + "EXECUTE FUNCTION identity.test_reject_audit()");
+            try {
+                StepVerifier.create(operator.disable(tenant, issued.keyId(), UUID.randomUUID(), actor, 1))
+                        .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+                assertThat(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model").block().version())
+                        .isEqualTo(1);
+                StepVerifier.create(operator.setTenantEnabled(tenant, UUID.randomUUID(), actor, false))
+                        .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+                assertThat(runtime.authenticate(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, "model").block())
+                        .isNotNull();
+                StepVerifier.create(operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, actor,
+                        List.of("model"), List.of(io.penstock.common.chat.Protocol.OPENAI), null)))
+                        .expectError(io.penstock.governance.identity.KeyManagementException.class).verify();
+                try (var count = statement.executeQuery("SELECT count(*) FROM identity.virtual_key WHERE tenant_id='" + tenant + "'")) {
+                    count.next(); assertThat(count.getInt(1)).isEqualTo(1);
+                }
+            } finally {
+                statement.execute("DROP TRIGGER test_audit_failure ON identity.audit");
+                statement.execute("DROP FUNCTION identity.test_reject_audit()");
+            }
+        }
+    }
+
+    private static void gatewayError(Mono<?> operation, io.penstock.common.error.GatewayErrorCode code) {
+        StepVerifier.create(operation).expectErrorSatisfies(error -> {
+            assertThat(error).isInstanceOf(io.penstock.common.error.GatewayException.class).hasNoCause();
+            assertThat(((io.penstock.common.error.GatewayException)error).code()).isEqualTo(code);
+        }).verify();
+    }
+
+    private static io.penstock.governance.identity.PostgresVirtualKeyService keys(String user, String password, byte[] pepper) {
+        var options = ConnectionFactoryOptions.builder().option(ConnectionFactoryOptions.DRIVER, "postgresql")
+                .option(ConnectionFactoryOptions.HOST, POSTGRES.getHost()).option(ConnectionFactoryOptions.PORT, mappedPort())
+                .option(ConnectionFactoryOptions.DATABASE, POSTGRES.getDatabaseName()).option(ConnectionFactoryOptions.USER, user)
+                .option(ConnectionFactoryOptions.PASSWORD, password).build();
+        return new io.penstock.governance.identity.PostgresVirtualKeyService(ConnectionFactories.get(options), pepper);
     }
 
     @Test

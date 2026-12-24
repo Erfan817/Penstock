@@ -20,6 +20,7 @@
 | [0012](./0012-postgresql-durable-billing.md) | 持久账务采用 PostgreSQL 权威事务 | Accepted，组件已测试，收费接入待实现 | 2026-12-24 |
 | [0013](./0013-audited-unknown-resolution.md) | 未知账务处置须审计并保持调用冻结 | Accepted，内部组件，不开放 HTTP | 2026-12-24 |
 | [0014](./0014-billing-migration-and-service-roles.md) | 账务版本迁移与服务权限分离 | Accepted，显式授权模板，未自动装配 | 2026-12-24 |
+| [0015](./0015-persistent-virtual-key-component.md) | 持久 Virtual Key 先交付独立鉴权组件 | Accepted，未接入 HTTP | 2026-12-24 |
 
 ## 模板
 

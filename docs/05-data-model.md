@@ -42,6 +42,14 @@ V4 新增只读 `billing.reconcile_accounts`，同一语句快照比较账户、
 
 不变式为账户余额等于事件 balance_delta 总和，账户冻结额等于事件 held_delta 总和及所有非终态请求 reserved_micros 总和。应在同一数据库快照中对账。跨月投影必须以非分区事件 ID 去重，不能依赖分区键唯一约束实现全局去重。
 
+### 2.0.1 已实现的独立 Virtual Key 组件
+
+V5 在 `identity` schema 创建 `tenant_access`、`virtual_key` 和只追加 `audit`，租户使用引用 `billing.account` 的 UUID。下节 bigint 租户表仍是尚未落地的历史草案，控制面接入前需统一标识。
+
+实际 Key 前缀为 `sk-pen-` 加 16 位小写十六进制，长度 23，秘密为下划线后的 64 位十六进制。`key_hash` 为 SHA-256(完整 Key UTF-8 字节 + pepper) 的 32 字节，表中没有明文字段。Key 带最多 128 个模型名与 OPENAI / ANTHROPIC 协议白名单，空列表默认拒绝。模型名最多 128 字符，Key 可有 expires_at、enabled 与版本号。每次鉴权无缓存查询，过期使用数据库 statement_timestamp。
+
+管理函数原子追加 ISSUE / DISABLE / SUSPEND / RESUME 审计，包含 tenant_id、operation_id、actor_id、key_id 及禁用预期版本。身份表不向服务角色开放 SELECT 或写入，运行角色只执行 lookup_key，操作角色只执行管理函数，PUBLIC 无权限。所有特权函数固定 search_path。后续管理 API 负责操作者认证与租户授权，内部服务不替代这些检查。
+
 ### 2.1 租户、管理员与 Virtual Key
 
 ```sql
