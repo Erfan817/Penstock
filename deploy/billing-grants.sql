@@ -14,6 +14,7 @@ GRANT EXECUTE ON FUNCTION billing.reserve(UUID, UUID, TEXT, BIGINT, BIGINT, BIGI
     billing.settle(UUID, UUID), billing.release(UUID, UUID), billing.mark_unknown(UUID, UUID)
     TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION billing.open_account(UUID), billing.add_credit(UUID, UUID, BIGINT),
-    billing.recover(INTEGER), billing.resolve_unknown(UUID, UUID, UUID, UUID, TEXT, TEXT, TEXT, BIGINT, BIGINT)
+    billing.recover(INTEGER), billing.resolve_unknown(UUID, UUID, UUID, UUID, TEXT, TEXT, TEXT, BIGINT, BIGINT),
+    billing.reconcile_accounts(UUID, INTEGER, UUID)
     TO :"operator_role";
 COMMIT;

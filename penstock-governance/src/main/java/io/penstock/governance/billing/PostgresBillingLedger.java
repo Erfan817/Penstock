@@ -81,6 +81,29 @@ public final class PostgresBillingLedger {
                 .map(PostgresBillingLedger::reservation).all()).timeout(timeout).onErrorMap(PostgresBillingLedger::safe);
     }
 
+    /** Keyset pagination. A complete page includes consistent accounts so callers can advance the cursor. */
+    public Flux<BillingReconciliation> reconcilePage(@org.jspecify.annotations.Nullable UUID afterTenant, int batchSize) {
+        return reconciliations(afterTenant, batchSize, null);
+    }
+
+    public Mono<BillingReconciliation> reconcileAccount(UUID tenant) {
+        return reconciliations(null, 1, Objects.requireNonNull(tenant)).singleOrEmpty();
+    }
+
+    private Flux<BillingReconciliation> reconciliations(@org.jspecify.annotations.Nullable UUID afterTenant, int batchSize,
+            @org.jspecify.annotations.Nullable UUID tenant) {
+        return Flux.defer(() -> {
+            var query = database.sql("SELECT * FROM billing.reconcile_accounts(:after,:batch,:tenant)").bind("batch", batchSize);
+            query = afterTenant == null ? query.bindNull("after", UUID.class) : query.bind("after", afterTenant);
+            query = tenant == null ? query.bindNull("tenant", UUID.class) : query.bind("tenant", tenant);
+            return query.map((row, metadata) -> new BillingReconciliation(value(row, "tenant_id", UUID.class),
+                    value(row, "balance_micros", Long.class), value(row, "held_micros", Long.class),
+                    value(row, "event_balance", java.math.BigDecimal.class), value(row, "event_held", java.math.BigDecimal.class),
+                    value(row, "request_held", java.math.BigDecimal.class), value(row, "unknown_requests", Long.class),
+                    value(row, "expired_requests", Long.class))).all();
+        }).timeout(timeout).onErrorMap(PostgresBillingLedger::safe);
+    }
+
     private Mono<BillingReservation> transition(String function, UUID tenant, UUID request) {
         return one(() -> database.sql("SELECT * FROM billing." + function + "(:tenant,:request)")
                 .bind("tenant", tenant).bind("request", request), PostgresBillingLedger::reservation);

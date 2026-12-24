@@ -44,6 +44,7 @@ class PostgresBillingLedgerTest {
         when(connection.close()).thenReturn(Mono.empty());
         when(connection.createStatement(anyString())).thenReturn(statement);
         when(statement.bind(anyString(), any())).thenReturn(statement);
+        when(statement.bindNull(anyString(), any())).thenReturn(statement);
         when(statement.bind(any(Integer.class), any())).thenReturn(statement);
         when(statement.execute()).thenAnswer(ignored -> Flux.just(result));
         when(result.map(any(BiFunction.class))).thenAnswer(invocation -> {
@@ -122,6 +123,29 @@ class PostgresBillingLedgerTest {
                 .isInstanceOf(BillingException.class);
         assertThat(new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
                 ResolutionCommand.Action.WAIVE, ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 0, 0)).isNotNull();
+    }
+
+    @Test
+    void reconciliationUsesExactNumericComparisonsAndBoundedPagination() {
+        var ledger = ledger();
+        when(row.get("event_balance", java.math.BigDecimal.class)).thenReturn(new java.math.BigDecimal("100.0"));
+        when(row.get("event_held", java.math.BigDecimal.class)).thenReturn(new java.math.BigDecimal("30.00"));
+        when(row.get("request_held", java.math.BigDecimal.class)).thenReturn(new java.math.BigDecimal("30"));
+        when(row.get("unknown_requests", Long.class)).thenReturn(0L);
+        when(row.get("expired_requests", Long.class)).thenReturn(0L);
+        StepVerifier.create(ledger.reconcilePage(null, 256)).assertNext(value -> {
+            assertThat(value.tenantId()).isEqualTo(tenant);
+            assertThat(value.consistent()).isTrue();
+            assertThat(value.requiresAttention()).isFalse();
+        }).verifyComplete();
+        StepVerifier.create(ledger.reconcilePage(tenant, 1)).expectNextCount(1).verifyComplete();
+        StepVerifier.create(ledger.reconcileAccount(tenant)).expectNextCount(1).verifyComplete();
+        for (var numbers : List.of(new long[]{99, 30, 30, 0, 0}, new long[]{100, 29, 30, 0, 0},
+                new long[]{100, 30, 29, 0, 0}, new long[]{100, 30, 30, 1, 0}, new long[]{100, 30, 30, 0, 1})) {
+            var snapshot = new BillingReconciliation(tenant, 100, 30, java.math.BigDecimal.valueOf(numbers[0]),
+                    java.math.BigDecimal.valueOf(numbers[1]), java.math.BigDecimal.valueOf(numbers[2]), numbers[3], numbers[4]);
+            assertThat(snapshot.requiresAttention()).isTrue();
+        }
     }
 
     @Test

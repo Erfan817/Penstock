@@ -38,6 +38,8 @@ V3 迁移撤销 PUBLIC 权限，仅审查的事务入口使用固定 search_path
 
 恢复没有删除记录的 TTL。过期 RESERVED 只能在确认尚未 DISPATCHED 时释放，EVIDENCED 幂等结算，其他已调用但无法确定的请求进入 UNKNOWN 并保留冻结额。扫描批次最多 256，未知或未恢复的过期请求阻止同租户新预扣。查询缺失请求返回 empty，不能当作已结算。
 
+V4 新增只读 `billing.reconcile_accounts`，同一语句快照比较账户、事件和请求，返回正常账户及差异，以 tenant UUID 游标每页最多 256 条，并报告 UNKNOWN / 过期计数。内部 R2DBC 接口支持单租户与整页检查，仅人工操作角色可调用，不自动修复。历史聚合工作量仍随账本增长，未做生产规模性能承诺。
+
 不变式为账户余额等于事件 balance_delta 总和，账户冻结额等于事件 held_delta 总和及所有非终态请求 reserved_micros 总和。应在同一数据库快照中对账。跨月投影必须以非分区事件 ID 去重，不能依赖分区键唯一约束实现全局去重。
 
 ### 2.1 租户、管理员与 Virtual Key

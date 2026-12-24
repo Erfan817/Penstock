@@ -45,7 +45,7 @@ class PostgresBillingLedgerIT {
     static void migrate() throws Exception {
         // Exercise a real V1 -> latest upgrade and retain checksummed schema history.
         assertThat(migrations("1").migrate().migrationsExecuted).isEqualTo(1);
-        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(2);
+        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(3);
         migrations(null).validate();
         assertThat(migrations(null).migrate().migrationsExecuted).isZero();
         try (var connection = jdbc(); var statement = connection.createStatement()) {
@@ -120,11 +120,64 @@ class PostgresBillingLedgerIT {
                     .isInstanceOf(java.sql.SQLException.class);
             statement.execute("RESET ROLE");
             try (var result = statement.executeQuery("SELECT count(*) FROM public.flyway_schema_history WHERE success")) {
-                result.next(); assertThat(result.getInt(1)).isEqualTo(3);
+                result.next(); assertThat(result.getInt(1)).isEqualTo(4);
             }
         }
         migrations(null).validate();
         invariant(tenant);
+    }
+
+    @Test
+    void reconciliationReportsDriftAndAttentionWithoutChangingFinancialState() throws Exception {
+        UUID tenant = funded(100), request = UUID.randomUUID();
+        var operator = newLedger("test_operator", OPERATOR_PASSWORD);
+        ledger.reserve(command(tenant, request, 10, 20, 600)).block();
+        var healthy = operator.reconcileAccount(tenant).block();
+        assertThat(healthy.consistent()).isTrue();
+        assertThat(healthy.requiresAttention()).isFalse();
+        ledger.dispatch(tenant, request).block();
+        ledger.markUnknown(tenant, request).block();
+        var unknown = operator.reconcileAccount(tenant).block();
+        assertThat(unknown.consistent()).isTrue();
+        assertThat(unknown.unknownRequests()).isEqualTo(1);
+        assertThat(unknown.requiresAttention()).isTrue();
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("UPDATE billing.account SET balance_micros=101 WHERE tenant_id='" + tenant + "'");
+        }
+        var drift = operator.reconcileAccount(tenant).block();
+        assertThat(drift.balanceMicros()).isEqualTo(101);
+        assertThat(drift.eventBalance()).isEqualByComparingTo("100");
+        assertThat(drift.consistent()).isFalse();
+        assertThat(operator.account(tenant).block().balanceMicros()).isEqualTo(101);
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("UPDATE billing.account SET balance_micros=100 WHERE tenant_id='" + tenant + "'");
+        }
+        invariant(tenant);
+        assertThat(operator.reconcileAccount(UUID.randomUUID()).block()).isNull();
+        expect(newLedger("test_runtime", RUNTIME_PASSWORD).reconcileAccount(tenant), BillingException.Code.UNAVAILABLE);
+        expect(operator.reconcilePage(null, 0).then(), BillingException.Code.INVALID);
+        expect(operator.reconcilePage(null, 257).then(), BillingException.Code.INVALID);
+    }
+
+    @Test
+    void reconciliationPaginationIncludesHealthyAccountsAndFlagsExpiredHolds() throws Exception {
+        var operator = newLedger("test_operator", OPERATOR_PASSWORD);
+        UUID first = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        UUID second = UUID.fromString("00000000-0000-0000-0000-000000000002");
+        operator.openAccount(first).block(); operator.openAccount(second).block();
+        var page = operator.reconcilePage(null, 1).collectList().block();
+        assertThat(page).hasSize(1);
+        assertThat(page.getFirst().tenantId()).isEqualTo(first);
+        assertThat(page.getFirst().requiresAttention()).isFalse();
+        assertThat(operator.reconcilePage(first, 1).blockFirst().tenantId()).isEqualTo(second);
+        ledger.credit(second, UUID.randomUUID(), 10).block();
+        ledger.reserve(command(second, UUID.randomUUID(), 1, 1, 600)).block();
+        expire(second);
+        assertThat(operator.reconcileAccount(second).block().expiredRequests()).isEqualTo(1);
+        assertThat(operator.reconcileAccount(second).block().consistent()).isTrue();
+        assertThat(operator.reconcileAccount(second).block().requiresAttention()).isTrue();
+        ledger.recoverExpired(256).collectList().block();
+        invariant(second);
     }
 
     @Test
