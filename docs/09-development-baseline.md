@@ -1,6 +1,6 @@
 # M0 工程说明与当前交付边界
 
-> 状态为本地基线已验证、远程 CI 待验证，版本 v0.1，更新于 2026-12-24。关联 M0、NFR-1、NFR-8 和 FR-7。最终验收结果见本文 §4。
+> 状态为本地及远程基线已验证，版本 v0.2，更新于 2026-12-24。关联 M0、NFR-1、NFR-8 和 FR-7。最终验收结果见本文 §4。
 
 ## 1. 本次交付
 
@@ -83,7 +83,7 @@ Spring 生态依赖版本由 Spring Boot 父 POM 管理，其他依赖与插件�
 | Bash `./mvnw -v` | 通过，使用 Maven 3.9.16 与 JDK 21 |
 | Compose 配置展开 | 提供测试占位密码时通过，缺少密码时按预期拒绝 |
 
-首次远程验收中 Ubuntu 构建、HTTP 冒烟与 Compose 校验通过，Windows Wrapper、Gitleaks 容器目录所有权检查和依赖扫描失败。依赖扫描报告 18 项 HIGH/CRITICAL 漏洞，因此按 ADR-0011 将运行时升级至 Spring Boot 4.2.1，并使用平台原生 Wrapper、精确历史误报指纹和进程级 Git 目录信任修复 CI。修复后本地 `clean verify` 的 32 项测试与打包 JAR 冒烟通过，Gitleaks 对推送分支历史扫描通过，Trivy 0.69.3 使用官方漏洞数据库扫描更新后的 SBOM，HIGH/CRITICAL 为 0。修复后的远程结果仍待本次推送验证。Trivy 对部分 SBOM 哈希算法提示不支持，扫描仍基于组件坐标完成，不等于证明不存在任何漏洞。Docker Desktop 已启动，M0 尚未新增数据库业务集成测试。
+首次远程验收中 Ubuntu 构建、HTTP 冒烟与 Compose 校验通过，Windows Wrapper、Gitleaks 容器目录所有权检查和依赖扫描失败。依赖扫描报告 18 项 HIGH/CRITICAL 漏洞，因此按 ADR-0011 将运行时升级至 Spring Boot 4.2.1，并使用平台原生 Wrapper、精确历史误报指纹和进程级 Git 目录信任修复 CI。修复后本地 `clean verify` 的 32 项测试与打包 JAR 冒烟通过，Gitleaks 对推送分支历史扫描通过，Trivy 0.69.3 使用官方漏洞数据库扫描更新后的 SBOM，HIGH/CRITICAL 为 0。远程提交 `ea3fa97` 的 [验收运行](https://github.com/Erfan817/Penstock/actions/runs/51507361121) 已全部通过，包含 Windows、Ubuntu、Gitleaks 与 Trivy。该记录对应 M0 的 32 项测试，后续 MVP 公共契约增量另有测试，不计入此历史基线。Trivy 对部分 SBOM 哈希算法提示不支持，扫描仍基于组件坐标完成，不等于证明不存在任何漏洞。Docker Desktop 已启动，M0 尚未新增数据库业务集成测试。
 
 初次测试曾发现配置和测试断言错误，并出现未消费响应体的客户端缓冲区泄漏报告。修正后完整构建通过，最终日志未再出现该报告，尚未执行长期流式压力测试。
 

@@ -4,7 +4,7 @@
 
 Penstock 位于业务应用、AI Agent 与异构大模型（OpenAI / Anthropic / Gemini / DeepSeek 等）及下游 MCP Server 之间，提供协议双向流式互转、四层智能路由、TTFT 感知高可用、分布式双维限流与两阶段预扣结算、MCP 统一聚合与 Tool ACL 治理、Prompt 护栏及 `pgvector` 多租户语义缓存。
 
-> 当前状态为 **M0 工程起步阶段**。Java 21 多模块骨架、WebFlux 启动入口、健康检查、Prometheus、架构测试与 CI 配置已加入。模型代理、鉴权计费和控制台仍待实现，以下能力表描述产品目标。
+> 当前处于 **MVP 开发阶段**。M0 工程基线已通过本地与远程验收，首个文本 IR / 协议 SPI 增量已通过本地验证。当前运行时仍只开放探针与指标，模型代理、鉴权计费和控制台尚未启用，以下能力表描述产品目标。
 
 ---
 
@@ -88,7 +88,7 @@ flowchart LR
 
 | 模块 | 职责 | 状态 |
 | :--- | :--- | :--- |
-| `penstock-common` | Canonical IR、SPI 接口、统一错误码、公共 DTO（零框架依赖） | 已建立模块与错误码契约，其余待实现 |
+| `penstock-common` | Canonical IR、SPI 接口、统一错误码、公共 DTO（零框架依赖） | 已建立模块、错误码及首个文本 IR / 协议 SPI 契约，其他能力待实现 |
 | `penstock-protocol` | OpenAI / Anthropic / Gemini 编解码与增量 SSE 状态机 | 模块骨架 |
 | `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 模块骨架 |
 | `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 模块骨架 |
@@ -141,7 +141,7 @@ Windows PowerShell 使用 `.\mvnw.cmd clean verify` 和 `curl.exe`。M0 不连�
 按可验收的端到端能力交付，详细 MVP 范围见 [功能需求 §1.4](./docs/01-functional-requirements.md#14-交付分层与-mvp-边界)。
 
 - [x] 需求、架构、UI/UX 基线文档
-- [ ] M0：工程脚手架与 32 项本地测试已通过，依赖扫描和跨平台 CI 待远程验证
+- [x] M0：工程脚手架、32 项测试、打包 HTTP 冒烟及 Linux / Windows / 密钥 / 漏洞扫描远程验收通过
 - [ ] MVP：OpenAI 兼容主链路 + 一个第二协议、有限上游适配、路由/Fallback、Key/限流/计量、管理 API、核心观测与流式故障测试
 - [ ] M1：更多协议与渠道、配置版本发布/回滚、控制台
 - [ ] M2：MCP、PII 护栏、语义缓存和高级路由（如确认有产品优先级）
