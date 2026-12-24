@@ -1,0 +1,131 @@
+# Penstock 测试策略
+
+> 状态：Draft · 版本：v0.2 · 更新：2026-12-22
+> 目标：用自动化测试守住需求（`01-functional-requirements.md`）、架构约束（`AGENT.md`）与性能红线（NFR）。
+
+---
+
+## 1. 测试金字塔与工具链
+
+| 层级 | 范围 | 工具 | 运行时机 |
+| :--- | :--- | :--- | :--- |
+| 单元测试 | 纯函数、IR 转换、路由算法、错误码映射、状态机 | JUnit 5、AssertJ、Reactor `StepVerifier`、jqwik（可选属性测试） | 每次提交 |
+| 协议契约测试 | 三协议两两组合 × 流式/非流式 × 特性矩阵 | JUnit 5 + 录制/构造的厂商 SSE 样本 + JSON Schema 校验 | 每次提交 |
+| 组件集成测试 | Redis Lua、PostgreSQL 迁移、Caffeine 热更新、LedgerWriter | Testcontainers（`pgvector/pgvector:pg16`、`redis:7`） | 每次提交 |
+| 上游模拟测试 | 上游 429/5xx/超时/断流/畸形 SSE、Fallback、熔断 | WireMock 或 MockWebServer（支持流式延迟与断开） | 每次提交 |
+| 模块约束测试 | 编译期依赖规则、数据面无阻塞调用 | ArchUnit | 每次提交 |
+| 端到端测试 | 完整网关启动 + 模拟上游 + 管理 API | Spring Boot Test + Testcontainers + WebTestClient | PR / CI |
+| 性能与泄漏测试 | 10k 并发 SSE、TTFT 额外损耗、堆外泄漏 | Gatling 或 k6 + `-Dio.netty.leakDetection.level=paranoid` | Nightly / 发布前 |
+| 混沌/故障注入 | Redis 宕机、PG 宕机、上游抖动、节点崩溃 | Toxiproxy / 测试容器启停 | Nightly / 发布前 |
+
+---
+
+## 2. 关键测试场景清单
+
+### 2.1 协议编解码（FR-1）
+
+- 入口 × 上游 6 种组合，各覆盖：纯文本、多轮对话、system 提示、工具定义与工具调用增量、工具结果、多模态图片（URL/base64）、思考链、停止词、`tool_choice`、usage 映射、结束原因映射。
+- 流式事件序列符合目标协议规范；`CodecSession` 在多分片工具参数、跨分片 UTF-8 字符、空流、仅 usage 流下的正确性。
+- 不支持字段降级指标记录；关键能力无法转换时返回 `UNSUPPORTED_CONVERSION`。
+- 错误响应在三种入口协议下格式正确且带 `x-penstock-error-code`。
+
+### 2.2 路由与高可用（FR-2）
+
+- SWRR 权重比例统计测试（偏差 ±5%）；`COST_FIRST` 与 `LATENCY_EMA` 选择结果。
+- 提交前 429/5xx/连接错误/TTFT 超时触发 Fallback；提交后错误不重试；全部候选失败全额退款。
+- 熔断状态机转换（CLOSED → OPEN → HALF_OPEN → CLOSED/OPEN）。
+- 非流式上游中途失败可重试；总时长上限触发取消与结算。
+- 同一请求内路由快照一致性（配置在请求中途变更不影响当前请求的候选集合）。
+
+### 2.3 鉴权、限流与计费（FR-3）
+
+- Virtual Key 前缀定位、哈希比对、过期/禁用/白名单/端点权限。
+- Lua Reserve：RPM/TPM/余额边界（恰好等于限额、超出 1 个、并发 100 请求仅 50 个成功）。
+- Reconcile 幂等：重复调用返回 `ALREADY_SETTLED`；预扣键过期后 no-op。
+- 客户端断流（`doOnCancel`）与上游异常（`doOnError`）都触发一次结算。
+- 上游无 usage 时 JTokkit 估算；`stream_options.include_usage` 注入与降级。
+- LedgerWriter：批量写入、崩溃后 `XAUTOCLAIM` 认领、重复消息幂等落库。
+- Redis 不可用：默认 fail-closed 返回 `DEPENDENCY_UNAVAILABLE`；`FAIL_OPEN` 配置生效。
+
+### 2.4 MCP（FR-4）
+
+- `initialize` 扇出与 `Mcp-Session-Id` 映射；节点重启后会话从 Redis 恢复。
+- `tools/list` 聚合、分页、命名空间前缀、长度超限跳过、ACL 默认拒绝。
+- `tools/call` ACL/QPS/参数规则拦截与对应 JSON-RPC 错误码；审计落库与脱敏。
+- 下游 Server 不可用/超时不影响其他 Server。
+
+### 2.5 护栏与语义缓存（FR-5）
+
+- AC 自动机敏感词匹配、规范化、动作（BLOCK/ALERT/MASK）、热重建与失败回退旧版本。
+- PII 脱敏与占位符还原，覆盖占位符跨 SSE 分片拆分。
+- 语义缓存准入条件（温度、tools、header 关闭）；作用域隔离（不同租户/上下文/参数不命中）。
+- 缓存命中流式回放契约校验；`cost_micros=0`、`cache_hit=true`；embedding 超时 fail-open。
+- 缓存清理与阈值调整。
+
+### 2.6 控制面与可观测性（FR-6/FR-7）
+
+- 配置更新乐观锁冲突（409）、变更广播、节点失效刷新、epoch 对账自愈、冷启动就绪。
+- 管理 API 权限矩阵（ADMIN / TENANT_OWNER）与租户隔离；登录限流与锁定。
+- 指标名称与标签存在性；TraceId 透传与 `x-request-id` 返回；健康检查状态。
+
+---
+
+## 3. 架构约束测试（ArchUnit）
+
+- `penstock-common` 不得依赖 Spring WebFlux、R2DBC、JDBC、Redis、Reactor Netty。
+- `penstock-protocol`、`penstock-core`、`penstock-governance`、`penstock-mcp`、`penstock-control` 之间不得互相依赖（仅允许依赖 `penstock-common`）。
+- 数据面包（`io.penstock.core..`、`io.penstock.protocol..`、`io.penstock.governance..`、`io.penstock.mcp..`）中不得出现 `.block()`、`Thread.sleep`、`java.sql`、`javax.sql`、`java.io.File` 同步读写等调用。
+- Controller 层不得直接访问 Repository；模块间只能通过 SPI 接口交互。
+
+---
+
+## 4. 性能、泄漏与混沌测试
+
+### 4.1 性能
+
+- 场景按当前交付阶段逐步扩大，MVP 先测核心协议主链路、长 SSE、慢客户端、取消和 Fallback，再扩展到缓存/MCP。
+- 每份结果记录 CPU/内存/网络、JDK 与依赖版本、并发模型、请求/响应分布、预热方式、持续时间、上游模拟器和测试脚本版本。
+- 网关额外 TTFT P99 < 10ms 与 10,000 并发 SSE 是待验证目标，不是未经实测的既成能力。首次基线建立前，不以这些数值作为发布承诺；基线审定后更新 01/06 文档。
+- 对照直连上游与经网关的测试时保持请求、上游延迟分布、连接复用和客户端读取速度一致。
+
+### 4.2 堆外内存泄漏
+
+- 所有流式测试启用 `ResourceLeakDetector.Level.PARANOID`。
+- 压测后强制 GC 并检查 Netty 泄漏报告与堆外内存回归到基线。
+
+### 4.3 混沌场景
+
+| 场景 | 期望 |
+| :--- | :--- |
+| Redis 宕机 30s | 按 fail-closed 返回 503；恢复后自动恢复；无数据损坏 |
+| PostgreSQL 宕机 5 分钟 | 数据面正常；Stream 积压；恢复后账单追平 |
+| 上游随机 429/500/延迟 | Fallback 成功；熔断生效；账单 `fallback_count` 正确 |
+| 网关节点 SIGKILL | 预扣键过期自动退款；其他节点继续服务；MCP 会话可恢复 |
+| Pub/Sub 断连 | 60s 内 epoch 对账自愈 |
+
+---
+
+## 5. CI 门禁
+
+M0 的 `.github/workflows/ci.yml` 已配置 Linux / Windows 的 `clean verify`、ArchUnit、JaCoCo 行覆盖率 80%、CycloneDX SBOM，以及 Gitleaks / Trivy 扫描任务。扫描器在 CI 内处理源码和 SBOM，拉取公开漏洞数据库，不上传源码或依赖清单。远程 CI 是否通过以实际运行记录为准。
+
+M0 尚无协议编解码、数据库与 Redis 访问、控制台代码，因此对应契约、Testcontainers、协议分支覆盖率和前端门禁待功能加入时启用。ArchUnit 对空业务模块允许无匹配类，同时读取子模块 POM 检查声明依赖，避免空骨架被误报为业务边界已充分验证。
+
+本地执行 `./mvnw clean verify`，Windows 使用 `.\mvnw.cmd clean verify`。M0 的 HTTP 冒烟测试启动真实随机端口，不依赖公网或 Docker。另有授权回归测试携带有效 CSRF token 与模拟登录用户，确认写请求由授权规则拒绝，避免仅凭 CSRF 403 判断授权正确。CI 还使用 Python 3.12 执行 `scripts/smoke.py` 启动最终 JAR 并检查 HTTP 边界。
+| 阶段 | 内容 | 阻断条件 |
+| :--- | :--- | :--- |
+| 1. 编译 | `./mvnw -q -DskipTests compile`、前端类型检查 | 失败 |
+| 2. 单元 + 契约 + 集成 | `./mvnw verify`（Testcontainers） | 失败 |
+| 3. 架构约束 | ArchUnit | 失败 |
+| 4. 覆盖率 | JaCoCo 行覆盖率 ≥ 80%，协议编解码分支覆盖率 ≥ 85% | 低于阈值 |
+| 5. 安全 | 依赖漏洞扫描、密钥扫描 | 高危漏洞或密钥泄露 |
+| 6. 前端 | `npm run build`、`vue-tsc --noEmit`、ESLint、Vitest | 失败 |
+| 7. Nightly | 性能、泄漏、混沌测试 | 回归超阈值告警 |
+
+---
+
+## 6. 测试数据与夹具
+
+- 协议样本放在 `src/test/resources/fixtures/{protocol}/`，覆盖成功、错误、空流、工具调用、思考链等场景。
+- 上游模拟使用 WireMock 场景状态机模拟 429 → 200、流中断、延迟超时。
+- 测试中禁用真实网络访问；所有密钥使用占位值。

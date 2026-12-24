@@ -1,0 +1,282 @@
+# Penstock 部署与运维手册
+
+> 状态：Draft · 版本：v0.2 · 更新：2026-12-22
+> 本文档定义本地开发编排、生产部署拓扑、配置参考、默认值、优雅停机、SLO 与运维 Runbook。配置默认值以本文档 §3 为单一来源。
+
+---
+
+## 1. 运行环境与本地编排
+
+### 1.1 依赖
+
+| 组件 | 版本 | 说明 |
+| :--- | :--- | :--- |
+| JDK | 21（LTS） | 后端运行时 |
+| Maven | 3.9+ | 使用 Maven Wrapper |
+| Node.js / npm | 20+ / npm 10+ | 管理控制台 |
+| PostgreSQL | 16 + `pgvector` 扩展 | 配置、账单、审计、语义缓存 |
+| Redis | 7.x | Lua、Pub/Sub、Stream；开启 AOF |
+| Docker | 24+（可选） | 本地依赖服务与镜像构建 |
+
+### 1.2 本地 `docker-compose`
+
+M0 已提供 `deploy/docker-compose.yml`，用于后续开发 PostgreSQL 和 Redis 集成。M0 应用尚未装配存储访问，不依赖这两个服务启动。
+
+先在当前终端设置 `POSTGRES_PASSWORD`，再运行 `docker compose -f deploy/docker-compose.yml up -d`。PowerShell 使用 `$env:POSTGRES_PASSWORD = '<本地开发密码>'`，Bash 使用 `export POSTGRES_PASSWORD='<本地开发密码>'`。不要提交真实密码。
+
+以下示例与编排文件保持一致，端口仅绑定本机回环地址。Redis 未启用认证，仅用于可信本机开发环境，容器网络中的其他工作负载仍可能访问它。
+
+```yaml
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: penstock
+      POSTGRES_USER: penstock
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your environment}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U penstock -d penstock"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports: ["127.0.0.1:6379:6379"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
+  redisdata:
+```
+
+> M0 仅提供 `application.yml` 的运行与监控配置。PostgreSQL、Redis、Flyway 与业务密钥校验将在对应 MVP 功能加入时装配，届时补充连接配置。
+
+---
+
+## 2. 部署拓扑
+
+### 2.1 单 Region 高可用拓扑
+
+```mermaid
+flowchart TB
+    LB["负载均衡 / Ingress (TLS 终止)"]
+    subgraph GW["网关节点 × N（无状态）"]
+        N1["penstock node-1"]
+        N2["penstock node-2"]
+        N3["penstock node-3"]
+    end
+    subgraph DATA["数据层"]
+        REDIS[("Redis 主从 + Sentinel<br/>AOF everysec")]
+        PG[("PostgreSQL 16 主从<br/>+ pgvector")]
+    end
+    subgraph OBS["可观测"]
+        PROM["Prometheus / Grafana"]
+        OTEL["OTel Collector"]
+    end
+
+    LB --> N1
+    LB --> N2
+    LB --> N3
+    N1 --> REDIS
+    N2 --> REDIS
+    N3 --> REDIS
+    N1 --> PG
+    N2 --> PG
+    N3 --> PG
+    PROM --> N1
+    PROM --> N2
+    PROM --> N3
+    N1 --> OTEL
+    N2 --> OTEL
+    N3 --> OTEL
+```
+
+- 网关节点完全无状态：配置走 Caffeine L1 + 周期对账，账单缓冲在 Redis Stream，MCP 会话在 Redis。
+- 控制面与数据面同进程（模块化单体），控制面数据库访问使用独立线程池；多节点均可提供管理 API（无本地状态）。
+- Redis 采用 Sentinel/主从，开启 AOF；PostgreSQL 采用主从 + 每日全量备份 + WAL 归档。
+- 数据面仅强依赖 Redis（fail-closed 策略）；PostgreSQL 不可用不影响数据面服务，但控制面不可用、账单在 Stream 中积压。
+
+### 2.2 Kubernetes 要点（后续补充清单）
+
+- Deployment 副本数 ≥ 3，配置 `readinessProbe` 指向 `/actuator/health/readiness`，`livenessProbe` 指向 `/actuator/health/liveness`。
+- `terminationGracePeriodSeconds` 大于最大排空时间（见 §4）。
+- 资源限制需覆盖 10k 并发 SSE 连接的堆外内存与文件描述符（`ulimit -n` ≥ 65535）。
+- 密钥通过 Secret 注入，不写入镜像。
+
+---
+
+## 3. 配置参考（默认值单一来源）
+
+### 3.1 数据面超时与限额
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `penstock.limits.max-body-bytes` | `10485760`（10MB） | 单请求体上限 |
+| `penstock.limits.max-sse-line-bytes` | `1048576`（1MB） | 单条 SSE 行上限 |
+| `penstock.upstream.connect-timeout-ms` | `3000` | 上游建连超时 |
+| `penstock.upstream.ttft-timeout-ms` | `5000` | 默认 TTFT 超时（渠道可覆盖） |
+| `penstock.upstream.idle-timeout-ms` | `15000` | 默认 Chunk Idle 超时（渠道可覆盖） |
+| `penstock.limits.max-request-duration-ms` | `300000` | 单请求总时长上限 |
+| `penstock.fallback.max-attempts` | `3` | 单请求最多尝试渠道数 |
+| `penstock.fallback.latency-ema-alpha` | `0.2` | 延迟 EMA 平滑系数 |
+| `penstock.fallback.cost-window-minutes` | `15` | 成本估算滚动窗口 |
+| `penstock.breaker.sliding-window-size` | `20` | 熔断滑动窗口调用数 |
+| `penstock.breaker.minimum-calls` | `10` | 熔断最小调用数 |
+| `penstock.breaker.failure-rate-threshold` | `50` | 失败率阈值（%） |
+| `penstock.breaker.open-wait-seconds` | `30` | OPEN 持续时间 |
+| `penstock.breaker.half-open-calls` | `3` | HALF_OPEN 允许探测数 |
+| `penstock.stream.keepalive-seconds` | `15` | SSE 心跳间隔 |
+
+### 3.2 治理与计费
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `penstock.ratelimit.window-seconds` | `60` | 限流窗口 |
+| `penstock.ratelimit.bucket-seconds` | `1` | 时间桶粒度 |
+| `penstock.quota.reserve-ttl-seconds` | `600` | 预扣键 TTL（必须大于总时长上限） |
+| `penstock.quota.redis-failure-mode` | `FAIL_CLOSED` | Redis 不可用时策略：`FAIL_CLOSED` / `FAIL_OPEN` |
+| `penstock.quota.default-max-tokens` | `1024` | 未指定 `max_tokens` 时的预扣输出上限 |
+| `penstock.quota.balance-snapshot-seconds` | `30` | 余额快照回写间隔 |
+| `penstock.ledger.batch-size` | `500` | 账单批量写入大小 |
+| `penstock.ledger.block-ms` | `200` | Stream 读取阻塞时长 |
+| `penstock.ledger.stream-maxlen` | `1000000` | Stream 最大长度（近似） |
+| `penstock.ledger.claim-idle-ms` | `60000` | pending 消息认领空闲阈值 |
+| `penstock.tokenizer.scheduler-threads` | CPU 核数 | Tokenizer 有界调度器线程数 |
+
+### 3.3 护栏、缓存与配置热更新
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `penstock.guardrail.placeholder-max-length` | `32` | 占位符最大长度（流式还原回退缓冲） |
+| `penstock.cache.enabled` | `false` | 全局开关（逻辑模型级可单独开启） |
+| `penstock.cache.similarity-threshold` | `0.950` | 默认相似度阈值 |
+| `penstock.cache.ttl-seconds` | `86400` | 缓存 TTL |
+| `penstock.cache.embedding-timeout-ms` | `800` | Embedding 调用超时 |
+| `penstock.cache.replay-chunk-chars` | `20` | 流式回放切片字符数 |
+| `penstock.cache.replay-interval-ms` | `10` | 流式回放间隔 |
+| `penstock.config.resync-seconds` | `60` | 配置周期对账间隔 |
+| `penstock.cache.l1.virtual-key-expire-seconds` | `300` | L1 兜底过期 |
+| `penstock.cache.l1.max-size` | `100000` | L1 最大条目 |
+
+### 3.4 安全与运行环境
+
+下表中的必填要求适用于装配鉴权、渠道托管与存储后的业务运行。M0 不读取这些业务变量。
+
+| 环境变量 | 必填 | 说明 |
+| :--- | :---: | :--- |
+| `PENSTOCK_MASTER_KEY` | 是 | 渠道 API Key 加密主密钥（32 字节 base64，或 KMS 引用） |
+| `PENSTOCK_MASTER_KEY_ID` | 是 | 主密钥版本标识（`api_key_kid`） |
+| `PENSTOCK_KEY_PEPPER` | 是 | Virtual Key 哈希 pepper |
+| `SPRING_DATASOURCE_URL` / `USERNAME` / `PASSWORD` | 是 | PostgreSQL 连接 |
+| `SPRING_DATA_REDIS_URL` | 是 | Redis 连接 |
+| `PENSTOCK_ADMIN_BOOTSTRAP_USERNAME` / `PASSWORD` | 首次 | 首次启动创建管理员账号（之后应禁用） |
+| `PENSTOCK_NODE_ID` | 否 | 节点标识，默认自动生成 |
+
+---
+
+### 3.5 M0 已生效的运行配置
+
+| 配置项或环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `PENSTOCK_BIND_ADDRESS` | `127.0.0.1` | 业务监听地址，容器中需显式覆盖 |
+| `PORT` | `8080` | 业务监听端口 |
+| `PENSTOCK_MANAGEMENT_ADDRESS` | `127.0.0.1` | 管理监听地址，承载探针和 Prometheus |
+| `PENSTOCK_MANAGEMENT_PORT` | `9090` | 管理监听端口，必须与业务端口不同，否则当前管理地址配置会使 Spring Boot 拒绝启动 |
+| `spring.lifecycle.timeout-per-shutdown-phase` | `60s` | Spring Boot 优雅关闭等待时间 |
+| `spring.codec.max-in-memory-size` | `10MB` | WebFlux 编解码聚合缓冲上限，完整请求体限额将在入口实现时补齐 |
+| `management.endpoints.web.exposure.include` | `health,prometheus` | 仅暴露健康与指标端点 |
+| `management.endpoint.health.show-details` | `never` | 不对外泄露依赖详情 |
+| `logging.structured.format.console` | `logstash` | 控制台 JSON 日志 |
+
+M0 允许匿名 GET 健康探针，独立管理监听还允许 GET Prometheus。业务与管理监听均拒绝其他请求。当前无用户账户、登录入口和模型代理。
+
+管理端口没有业务鉴权。部署到容器或远程主机时，覆盖管理地址前必须通过网络策略限制访问，禁止把 Prometheus 直接暴露到公网。M0 readiness 仅表示应用进程已就绪，不表示数据库、Redis、模型上游或路由配置已就绪。
+
+---
+
+## 4. 优雅停机与滚动发布
+
+```mermaid
+sequenceDiagram
+    participant K as 编排平台
+    participant N as 网关节点
+    participant R as Redis/上游
+    K->>N: SIGTERM
+    N->>N: readiness → OUT_OF_SERVICE
+    K->>K: 负载均衡摘除流量（等待传播）
+    N->>N: 停止接收新请求
+    N->>N: 等待在途 SSE 流完成（上限 60s）
+    N->>R: 通知 LedgerWriter 刷完当前批次
+    N->>N: 关闭 EventLoop 与连接池
+    N-->>K: 退出（0）
+```
+
+- 收到 `SIGTERM` 后立即将 readiness 置为 `OUT_OF_SERVICE`；在途流允许继续完成，超过最大排空时间（默认 60s）后强制取消并触发 Reconcile。
+- `LedgerWriter` 停止拉取新消息前刷完已读取批次并 `XACK`；未确认消息由其他节点 `XAUTOCLAIM`。
+- 滚动发布采用 `maxUnavailable=0`、`maxSurge=1`；数据库迁移遵循 expand-contract，应用先兼容新旧两版 schema。
+- 节点崩溃时预扣键 TTL 到期自动失效，在途请求的账单缺口有界，由对账任务记录孤儿预扣指标。
+
+---
+
+## 5. SLO 与告警
+
+> 表内数字在脚手架完成后须通过固定环境的压测与故障演练校准。项目尚无实现和实测数据时，这些值是待验证目标，不代表当前可用性或性能承诺。基准测试方法见 `07-testing-strategy.md` §4.1。
+
+| SLI / SLO | 目标 | 告警条件（示例） |
+| :--- | :--- | :--- |
+| 请求成功率（非 5xx） | >= 99.9% / 30 天 | 5 分钟成功率 < 99.5% |
+| 网关额外 TTFT 损耗 P99 | < 10ms | 持续 5 分钟 > 20ms |
+| TTFT P95（按逻辑模型） | 因模型而异，以基线为准 | 相对 7 天基线上升 > 50% |
+| 配置热更新时效 | P99 < 1s | 节点 epoch 落后 > 2 分钟 |
+| 账单落库延迟 | P99 < 10s | `penstock_ledger_write_lag_seconds` > 60s 持续 5 分钟 |
+| 渠道熔断 | — | 任一渠道进入 OPEN 持续 > 1 分钟 |
+| Redis 可用性 | 99.95% | 任一节点 `penstock_redis_errors_total` 持续增长 |
+| 上游鉴权错误 | — | `channel_auth_error` 计数 > 0 |
+
+---
+
+## 6. 运维 Runbook
+
+| 场景 | 处置步骤 |
+| :--- | :--- |
+| **Redis 不可用** | 1) 检查 Sentinel 主从切换与网络；2) 确认节点是否按 `FAIL_CLOSED` 返回 503；3) Redis 恢复后观察余额与限流窗口重建；4) 若曾开启 `FAIL_OPEN`，核对期间账单缺口。 |
+| **Redis 数据丢失** | 1) 从 AOF/副本恢复；2) 若无法恢复，使用最近 `tenant.balance_micros` 快照 + 增量账单重建余额；3) 执行对账任务并修复漂移。 |
+| **PostgreSQL 不可用** | 数据面继续服务；监控 `penstock_ledger_pending_messages` 与 Stream 长度；恢复 PG 后确认 LedgerWriter 追平、pending 清空；控制面只读/报错属预期。 |
+| **账单积压** | 检查 `penstock_ledger_write_lag_seconds` 与 PG 写入延迟；临时增加消费并发/批量；确认未接近 Stream MAXLEN。 |
+| **渠道大面积熔断** | 查看 `penstock_circuit_state` 与上游状态页；必要时在控制台禁用故障渠道或调整优先级；确认备用渠道健康；恢复后等待半开探测。 |
+| **渠道 401/403 告警** | 核对渠道 API Key 是否过期/被吊销；在控制台重置 Key；确认新 Key 连通性测试通过。 |
+| **配置不同步** | 查看 `/system/config-version` 与各节点 epoch；触发 `POST /system/config-sync`；若仍不一致，检查 Redis Pub/Sub 连通性并重启异常节点。 |
+| **护栏误拦截/漏拦截** | 调整词库并发布（自动重建 AC 自动机）；观察 `penstock_guardrail_blocked_total`；必要时临时禁用规则。 |
+| **语义缓存异常命中** | 在控制台按租户/模型清理缓存；检查阈值与 `context_hash`/`params_hash` 配置；关闭对应逻辑模型的缓存开关。 |
+| **孤儿预扣（节点崩溃）** | 预扣键 600s 后自动失效；对账任务统计 `orphan_reserve` 数量；无需人工退款。 |
+
+---
+
+## 7. 容量规划参考
+
+| 资源 | 10,000 并发 SSE 连接估算 |
+| :--- | :--- |
+| 文件描述符 | ≥ 65,535（单连接双向 socket + 上游连接） |
+| 堆外内存 | 单连接缓冲 ~ 8–32KB，预留 ≥ 1GB 并监控 Netty 泄漏 |
+| EventLoop 线程 | CPU 核数（如 8 核） |
+| 上游连接池 | 按渠道配置 `maxConnections`，共享 Reactor Netty 连接池 |
+| Redis QPS | 每请求约 2–4 次 Lua 调用（RPM、Reserve、Reconcile、XADD），压测确认单实例容量 |
+
+---
+
+## 8. 备份与恢复
+
+- **PostgreSQL**：每日全量备份 + WAL 归档（PITR）；恢复演练每季度一次。
+- **Redis**：AOF everysec + 主从；余额可由 PG 快照 + 账单重建。
+- **配置导出**：控制面提供配置导出（JSON）能力（后续迭代），用于灾难恢复与迁移。

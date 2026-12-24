@@ -1,0 +1,38 @@
+# 架构决策记录（ADR）
+
+架构决策记录（Architecture Decision Record）用于记录对项目结构、技术选型、数据一致性或运行模型有长期影响的关键决策。
+
+## 索引
+
+| 编号 | 标题 | 状态 | 日期 |
+| :--- | :--- | :---: | :--- |
+| [0001](./0001-modular-monolith-and-spi.md) | 模块化单体 + Maven 多模块 + SPI 隔离 | Accepted | 2026-12-22 |
+| [0002](./0002-reactive-data-plane-blocking-control-plane.md) | 数据面全响应式，控制面阻塞 JDBC 且线程隔离 | Accepted | 2026-12-22 |
+| [0003](./0003-canonical-ir-and-protocol-codecs.md) | Canonical IR 置于 `penstock-common`，每协议有状态编解码会话 | Accepted | 2026-12-22 |
+| [0004](./0004-redis-lua-quota-and-stream-ledger.md) | Redis Lua 原子预扣结算 + Redis Stream 持久化账单缓冲 | Accepted | 2026-12-22 |
+| [0005](./0005-config-hot-reload.md) | Caffeine L1 + 版本化 Pub/Sub 广播 + 周期对账 | Accepted | 2026-12-22 |
+| [0006](./0006-commit-point-fallback.md) | 以“首个内容分片写出”为提交点，之前可跨厂商重试 | Accepted | 2026-12-22 |
+| [0007](./0007-semantic-cache-isolation.md) | 语义缓存严格作用域隔离 + pgvector | Accepted | 2026-12-22 |
+| [0008](./0008-offline-tokenizer-jtokkit.md) | JTokkit 离线计数兜底，上游 usage 优先 | Accepted | 2026-12-22 |
+| [0009](./0009-ledger-event-atomicity.md) | 账务事件原子性与恢复边界 | Proposed | 2026-12-23 |
+| [0010](./0010-config-release-and-rollback.md) | 配置验证、发布与回滚 | Proposed | 2026-12-23 |
+
+## 模板
+
+```markdown
+# ADR-XXXX：标题
+
+- 状态：Proposed | Accepted | Superseded by ADR-YYYY | Deprecated
+- 日期：YYYY-MM-DD
+- 关联需求：FR-x.y / NFR-x
+
+## 背景
+## 决策
+## 后果（正面 / 负面）
+## 备选方案与未选原因
+```
+
+## 规则
+
+- 任何架构级变更（存储、通信、线程模型、一致性策略、模块边界）必须先新增或更新 ADR。
+- 已接受的 ADR 不直接改写结论；变更时新增 ADR 并将旧 ADR 状态标注为 `Superseded by ADR-XXXX`。
