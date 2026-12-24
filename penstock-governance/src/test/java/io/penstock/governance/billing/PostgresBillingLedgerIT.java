@@ -28,20 +28,103 @@ class PostgresBillingLedgerIT {
             .withDatabaseName("billing_test").withUsername("test_billing")
             .withPassword(UUID.randomUUID().toString())
             .withCommand("postgres", "-c", "fsync=on", "-c", "full_page_writes=on", "-c", "synchronous_commit=on");
+    private static final String RUNTIME_PASSWORD = UUID.randomUUID().toString();
+    private static final String OPERATOR_PASSWORD = UUID.randomUUID().toString();
     static PostgresBillingLedger ledger;
+
+    private static org.flywaydb.core.Flyway migrations(String target) {
+        var configuration = org.flywaydb.core.Flyway.configure()
+                .dataSource("jdbc:postgresql://" + POSTGRES.getHost() + ":" + mappedPort() + "/" + POSTGRES.getDatabaseName(),
+                        POSTGRES.getUsername(), POSTGRES.getPassword())
+                .locations("classpath:db/billing").defaultSchema("public").cleanDisabled(true);
+        if (target != null) { configuration.target(target); }
+        return configuration.load();
+    }
 
     @BeforeAll
     static void migrate() throws Exception {
-        for (var migration : List.of("V1__durable_billing.sql", "V2__audited_resolution.sql")) {
-            try (var resource = PostgresBillingLedgerIT.class.getResourceAsStream("/db/billing/" + migration)) {
-                assertThat(resource).isNotNull();
-                try (var connection = jdbc(); var statement = connection.createStatement()) {
-                    statement.execute(new String(resource.readAllBytes(), StandardCharsets.UTF_8));
-                }
-            }
+        // Exercise a real V1 -> latest upgrade and retain checksummed schema history.
+        assertThat(migrations("1").migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(2);
+        migrations(null).validate();
+        assertThat(migrations(null).migrate().migrationsExecuted).isZero();
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("CREATE ROLE test_runtime LOGIN PASSWORD '" + RUNTIME_PASSWORD + "' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            statement.execute("CREATE ROLE test_operator LOGIN PASSWORD '" + OPERATOR_PASSWORD + "' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            statement.execute("CREATE ROLE test_untrusted NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT");
+            String grants = java.nio.file.Files.readString(java.nio.file.Path.of(System.getProperty("penstock.project-root"))
+                    .resolve("deploy/billing-grants.sql"));
+            grants = grants.lines().filter(line -> !line.startsWith("\\")).collect(java.util.stream.Collectors.joining("\n"))
+                    .replace(":\"runtime_role\"", "\"test_runtime\"").replace(":\"operator_role\"", "\"test_operator\"");
+            statement.execute(grants);
         }
         ledger = newLedger();
         StepVerifier.setDefaultTimeout(Duration.ofSeconds(20));
+    }
+
+    @Test
+    void runtimeRoleUsesFunctionsButCannotChangeBalancesOrPerformManualOperations() throws Exception {
+        UUID tenant = funded(100), request = UUID.randomUUID();
+        var runtime = newLedger("test_runtime", RUNTIME_PASSWORD);
+        assertThat(runtime.reserve(command(tenant, request, 10, 20, 600)).block().reservedMicros()).isEqualTo(30);
+        runtime.dispatch(tenant, request).block();
+        runtime.checkpoint(tenant, request, 1, 5, 3, true).block();
+        assertThat(runtime.settle(tenant, request).block().costMicros()).isEqualTo(8);
+        assertThat(runtime.account(tenant).block().balanceMicros()).isEqualTo(92);
+        expect(runtime.credit(tenant, UUID.randomUUID(), 1), BillingException.Code.UNAVAILABLE);
+        expect(runtime.openAccount(UUID.randomUUID()), BillingException.Code.UNAVAILABLE);
+        expect(runtime.recoverExpired(10).then(), BillingException.Code.UNAVAILABLE);
+        expect(runtime.resolve(new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                ResolutionCommand.Action.WAIVE, ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 5, 3)),
+                BillingException.Code.UNAVAILABLE);
+        try (var connection = jdbcAs("test_runtime", RUNTIME_PASSWORD); var statement = connection.createStatement()) {
+            for (var sql : List.of("UPDATE billing.account SET balance_micros=1000000",
+                    "INSERT INTO billing.event(tenant_id,operation_id,kind) VALUES ('" + tenant + "','" + UUID.randomUUID() + "','CREDIT')",
+                    "DELETE FROM billing.event", "ALTER TABLE billing.account DISABLE TRIGGER ALL",
+                    "SELECT billing.lock_account('" + tenant + "')", "CREATE TABLE billing.evil(id int)")) {
+                assertThatThrownBy(() -> statement.execute(sql)).isInstanceOf(java.sql.SQLException.class);
+            }
+            // A malicious search_path cannot redirect the definer's table access.
+            statement.execute("CREATE TEMP TABLE account(tenant_id uuid, balance_micros bigint, held_micros bigint)");
+            statement.execute("SET search_path=pg_temp,public");
+            UUID isolated = UUID.randomUUID();
+            try (var result = statement.executeQuery("SELECT * FROM billing.reserve('" + tenant + "','" + isolated
+                    + "','" + "a".repeat(64) + "',1,1,1000000,1000000,600)")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getLong("reserved_micros")).isEqualTo(2);
+            }
+            try (var result = statement.executeQuery("SELECT count(*) FROM pg_temp.account")) {
+                result.next(); assertThat(result.getInt(1)).isZero();
+            }
+        }
+        invariant(tenant);
+    }
+
+    @Test
+    void operatorAndPublicPermissionsAreSeparatedAndMigrationHistoryIsValidated() throws Exception {
+        var operator = newLedger("test_operator", OPERATOR_PASSWORD);
+        UUID tenant = UUID.randomUUID();
+        operator.openAccount(tenant).block();
+        operator.credit(tenant, UUID.randomUUID(), 100).block();
+        expect(operator.reserve(command(tenant, UUID.randomUUID(), 1, 1, 600)), BillingException.Code.UNAVAILABLE);
+        UUID request = UUID.randomUUID();
+        ledger.reserve(command(tenant, request, 1, 1, 600)).block();
+        ledger.dispatch(tenant, request).block();
+        ledger.markUnknown(tenant, request).block();
+        assertThat(operator.resolve(new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                ResolutionCommand.Action.WAIVE, ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 0, 0))
+                .block().state()).isEqualTo(BillingReservation.State.RELEASED);
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("SET ROLE test_untrusted");
+            assertThatThrownBy(() -> statement.execute("SELECT billing.open_account('" + UUID.randomUUID() + "')"))
+                    .isInstanceOf(java.sql.SQLException.class);
+            statement.execute("RESET ROLE");
+            try (var result = statement.executeQuery("SELECT count(*) FROM public.flyway_schema_history WHERE success")) {
+                result.next(); assertThat(result.getInt(1)).isEqualTo(3);
+            }
+        }
+        migrations(null).validate();
+        invariant(tenant);
     }
 
     @Test
@@ -363,11 +446,20 @@ class PostgresBillingLedgerIT {
         return Integer.parseInt(bindings[0].getHostPortSpec());
     }
 
+    private static Connection jdbcAs(String user, String password) throws Exception {
+        return DriverManager.getConnection("jdbc:postgresql://" + POSTGRES.getHost() + ":" + mappedPort()
+                + "/" + POSTGRES.getDatabaseName() + "?connectTimeout=2&socketTimeout=5", user, password);
+    }
+
     private static PostgresBillingLedger newLedger() {
+        return newLedger(POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static PostgresBillingLedger newLedger(String user, String password) {
         var options = ConnectionFactoryOptions.builder().option(ConnectionFactoryOptions.DRIVER, "postgresql")
                 .option(ConnectionFactoryOptions.HOST, POSTGRES.getHost()).option(ConnectionFactoryOptions.PORT, mappedPort())
-                .option(ConnectionFactoryOptions.DATABASE, POSTGRES.getDatabaseName()).option(ConnectionFactoryOptions.USER, POSTGRES.getUsername())
-                .option(ConnectionFactoryOptions.PASSWORD, POSTGRES.getPassword()).build();
+                .option(ConnectionFactoryOptions.DATABASE, POSTGRES.getDatabaseName()).option(ConnectionFactoryOptions.USER, user)
+                .option(ConnectionFactoryOptions.PASSWORD, password).build();
         return new PostgresBillingLedger(ConnectionFactories.get(options));
     }
 

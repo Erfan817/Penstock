@@ -233,7 +233,9 @@ java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar --spri
 
 ADR-0012 已将账务权威迁移至 PostgreSQL。§3.2 中 Redis 余额快照、预扣 TTL 和 Stream 财务持久化配置是旧草案，当前账务组件不读取这些配置，也不提供账务 FAIL_OPEN。
 
-当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。生产业务角色不应持有表所有者或超级用户权限。现有开发网关持续显示 unbilled-development。
+当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V3，真实测试已使用 Flyway 验证 V1 升级到最新版本、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
+
+V3 默认撤销 PUBLIC 的账务权限。部署时由迁移所有者执行 `deploy/billing-grants.sql`，通过 psql `-v runtime_role=... -v operator_role=...` 绑定已有角色的标识符。调用服务只能使用预扣、调用状态、检查点和结算函数，人工操作服务可开户、入账、恢复和处置 UNKNOWN，两者均不直接写表。事务入口固定 search_path 并用 SECURITY DEFINER 访问迁移所有者的表。生产账号不得拥有表、schema、超级用户、CREATEROLE 或迁移所有者成员关系。授权模板不清理既有额外权限，旧角色需另行审计。角色均为可信服务身份，最终用户租户授权和人工操作者审批仍由应用层负责。
 
 组件调用超时默认 5 秒，构造器允许 0–30 秒内的正值。预扣恢复期限要求 1–3600 秒，检查点每请求最多 4096 个，恢复批次 1–256。期限不是删除 TTL。PG 必须为权威主库，启用 fsync、full_page_writes，每个写事务强制 synchronous_commit=on。连接池和租户权限将在收费装配时配置。
 
