@@ -39,6 +39,15 @@ class AuthorizationBoundaryTest {
     }
 
     @Test
+    void trailingSlashesCannotExpandOperationalAllowlist() {
+        for (var path : new String[]{"/actuator/health/", "/actuator/health/liveness/",
+                "/actuator/prometheus/", "/actuator/env/"}) {
+            client.get().uri(path).exchange()
+                    .expectStatus().isForbidden().expectBody().returnResult();
+        }
+    }
+
+    @Test
     void authenticatedReadsCannotBypassDefaultDenial() {
         for (var path : new String[]{"/v1/models", "/admin/api/v1/channels", "/actuator/env"}) {
             client.get().uri(path).exchange()

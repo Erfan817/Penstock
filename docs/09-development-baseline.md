@@ -4,7 +4,7 @@
 
 ## 1. 本次交付
 
-- Java 21、Spring Boot 3.5.16、Maven 3.9.16 和官方 Maven Wrapper 3.3.4，Wrapper 校验发行包 SHA-256。
+- Java 21、Spring Boot 4.2.1、Maven 3.9.16 和官方 Maven Wrapper 3.3.4，Wrapper 校验发行包 SHA-256。
 - 七个后端 Maven 模块，基础包名使用 `io.penstock.<module>`。模块间依赖遵循 ADR-0001。
 - `penstock-common` 只包含 JDK、JSpecify 与已发布错误码契约。Canonical IR 与 SPI 将随第一条业务链路按需加入。
 - `penstock-bootstrap` 提供 WebFlux / Reactor Netty 入口、结构化日志、优雅停机、健康探针与独立管理监听的 Prometheus。
@@ -75,7 +75,7 @@ Spring 生态依赖版本由 Spring Boot 父 POM 管理，其他依赖与插件�
 | `./mvnw.cmd -B -ntp clean verify` | 通过，根项目与七个子模块构建成功 |
 | 错误码契约 | 20 项通过 |
 | HTTP 冒烟 | 4 项通过 |
-| 有效 CSRF 与模拟登录用户授权回归 | 2 项通过，总计 31 项测试通过 |
+| 有效 CSRF、模拟登录用户与尾斜杠授权回归 | 3 项通过，总计 32 项测试通过 |
 | 架构与声明依赖 | 5 项通过 |
 | JaCoCo 行覆盖率 | common 27/27 行，bootstrap 21/21 行，启动 main 排除 |
 | PARANOID 测试日志 | 最终通过轮次未出现 Netty 泄漏报告 |
@@ -83,7 +83,7 @@ Spring 生态依赖版本由 Spring Boot 父 POM 管理，其他依赖与插件�
 | Bash `./mvnw -v` | 通过，使用 Maven 3.9.16 与 JDK 21 |
 | Compose 配置展开 | 提供测试占位密码时通过，缺少密码时按预期拒绝 |
 
-Docker 引擎未启动，数据库和 Redis 容器尚未实际运行。GitHub Actions 尚未推送和执行，Linux runner、Gitleaks 与 Trivy 扫描尚未经实际运行验证。
+首次远程验收中 Ubuntu 构建、HTTP 冒烟与 Compose 校验通过，Windows Wrapper、Gitleaks 容器目录所有权检查和依赖扫描失败。依赖扫描报告 18 项 HIGH/CRITICAL 漏洞，因此按 ADR-0011 将运行时升级至 Spring Boot 4.2.1，并使用平台原生 Wrapper、精确历史误报指纹和进程级 Git 目录信任修复 CI。修复后本地 `clean verify` 的 32 项测试与打包 JAR 冒烟通过，Gitleaks 对推送分支历史扫描通过，Trivy 0.69.3 使用官方漏洞数据库扫描更新后的 SBOM，HIGH/CRITICAL 为 0。修复后的远程结果仍待本次推送验证。Trivy 对部分 SBOM 哈希算法提示不支持，扫描仍基于组件坐标完成，不等于证明不存在任何漏洞。Docker Desktop 已启动，M0 尚未新增数据库业务集成测试。
 
 初次测试曾发现配置和测试断言错误，并出现未消费响应体的客户端缓冲区泄漏报告。修正后完整构建通过，最终日志未再出现该报告，尚未执行长期流式压力测试。
 

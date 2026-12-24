@@ -237,7 +237,7 @@ X-CSRF-Token: ...
   "data": {
     "id": 101,
     "name": "prod-agent",
-    "keyPrefix": "sk-pen-a1b2c3d4",
+    "keyPrefix": "{{VIRTUAL_KEY_PREFIX}}",
     "plainKey": "{{VIRTUAL_KEY_RETURNED_ONCE}}",
     "allowedModels": ["coding-fast", "chat-default"],
     "rpmLimit": 600,

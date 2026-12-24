@@ -5,8 +5,9 @@ spring:
     web-application-type: reactive
   lifecycle:
     timeout-per-shutdown-phase: 60s
-  codec:
-    max-in-memory-size: 10MB
+  http:
+    codecs:
+      max-in-memory-size: 10MB
 
 server:
   address: ${PENSTOCK_BIND_ADDRESS:127.0.0.1}

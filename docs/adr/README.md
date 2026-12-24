@@ -16,6 +16,7 @@
 | [0008](./0008-offline-tokenizer-jtokkit.md) | JTokkit 离线计数兜底，上游 usage 优先 | Accepted | 2026-12-22 |
 | [0009](./0009-ledger-event-atomicity.md) | 账务事件原子性与恢复边界 | Proposed | 2026-12-23 |
 | [0010](./0010-config-release-and-rollback.md) | 配置验证、发布与回滚 | Proposed | 2026-12-23 |
+| [0011](./0011-supported-runtime-security-baseline.md) | 受支持运行时与跨平台构建校验 | Accepted | 2026-12-24 |
 
 ## 模板
 

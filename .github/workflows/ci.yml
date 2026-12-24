@@ -28,9 +28,13 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: compile, test, architecture, coverage and sbom
-        shell: bash
+      - name: compile, test, architecture, coverage and sbom on Linux
+        if: runner.os != 'Windows'
         run: bash ./mvnw -B -ntp clean verify
+      - name: compile, test, architecture, coverage and sbom on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./mvnw.cmd -B -ntp clean verify
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -62,8 +66,12 @@ jobs:
           fetch-depth: 0
       - name: scan tracked source and history
         uses: docker://zricethezav/gitleaks:v8.24.2
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: /github/workspace
         with:
-          args: detect --source=/github/workspace --redact --exit-code=1
+          args: detect --source=/github/workspace --gitleaks-ignore-path=/github/workspace/.gitleaksignore --redact --exit-code=1
 
   dependencies:
     name: dependency vulnerability scan

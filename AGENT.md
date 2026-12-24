@@ -8,7 +8,7 @@
 
 - **项目名称**：Penstock（云原生 Java AI & MCP 统一流量网关）
 - **核心技术栈**：
-  - 后端数据面 & 控制面：Java 21 + Spring Boot 3.4+ + Spring WebFlux (Reactor Netty) + Caffeine + Redis (Lua / PubSub / Stream) + PostgreSQL 16 (`pgvector`) + Flyway + Resilience4j + JTokkit + Micrometer/OTel
+  - 后端数据面 & 控制面：Java 21 + Spring Boot 4.2+ + Spring WebFlux (Reactor Netty) + Caffeine + Redis (Lua / PubSub / Stream) + PostgreSQL 16 (`pgvector`) + Flyway + Resilience4j + JTokkit + Micrometer/OTel
   - 管理控制台前端：Vue 3 + TypeScript + Vite + Tailwind CSS / Naive UI（或 ECharts）
 - **工程基线**：JDK 21、Maven 3.9+（使用 Maven Wrapper）、Node.js 20+ / npm、Docker（本地依赖服务）
 - **文档索引**：

@@ -194,7 +194,7 @@ flowchart TB
 | `PENSTOCK_MANAGEMENT_ADDRESS` | `127.0.0.1` | 管理监听地址，承载探针和 Prometheus |
 | `PENSTOCK_MANAGEMENT_PORT` | `9090` | 管理监听端口，必须与业务端口不同，否则当前管理地址配置会使 Spring Boot 拒绝启动 |
 | `spring.lifecycle.timeout-per-shutdown-phase` | `60s` | Spring Boot 优雅关闭等待时间 |
-| `spring.codec.max-in-memory-size` | `10MB` | WebFlux 编解码聚合缓冲上限，完整请求体限额将在入口实现时补齐 |
+| `spring.http.codecs.max-in-memory-size` | `10MB` | WebFlux 编解码聚合缓冲上限，完整请求体限额将在入口实现时补齐 |
 | `management.endpoints.web.exposure.include` | `health,prometheus` | 仅暴露健康与指标端点 |
 | `management.endpoint.health.show-details` | `never` | 不对外泄露依赖详情 |
 | `logging.structured.format.console` | `logstash` | 控制台 JSON 日志 |

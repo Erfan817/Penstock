@@ -1,6 +1,6 @@
 # Penstock
 
-**云原生 AI & MCP 统一流量网关** — 基于 Java 21 + Spring Boot 3.5.16 + Spring WebFlux (Reactor Netty) 构建。
+**云原生 AI & MCP 统一流量网关** — 基于 Java 21 + Spring Boot 4.2.1 + Spring WebFlux (Reactor Netty) 构建。
 
 Penstock 位于业务应用、AI Agent 与异构大模型（OpenAI / Anthropic / Gemini / DeepSeek 等）及下游 MCP Server 之间，提供协议双向流式互转、四层智能路由、TTFT 感知高可用、分布式双维限流与两阶段预扣结算、MCP 统一聚合与 Tool ACL 治理、Prompt 护栏及 `pgvector` 多租户语义缓存。
 
@@ -141,7 +141,7 @@ Windows PowerShell 使用 `.\mvnw.cmd clean verify` 和 `curl.exe`。M0 不连�
 按可验收的端到端能力交付，详细 MVP 范围见 [功能需求 §1.4](./docs/01-functional-requirements.md#14-交付分层与-mvp-边界)。
 
 - [x] 需求、架构、UI/UX 基线文档
-- [ ] M0：工程脚手架与 31 项本地测试已通过，依赖扫描和跨平台 CI 待远程验证
+- [ ] M0：工程脚手架与 32 项本地测试已通过，依赖扫描和跨平台 CI 待远程验证
 - [ ] MVP：OpenAI 兼容主链路 + 一个第二协议、有限上游适配、路由/Fallback、Key/限流/计量、管理 API、核心观测与流式故障测试
 - [ ] M1：更多协议与渠道、配置版本发布/回滚、控制台
 - [ ] M2：MCP、PII 护栏、语义缓存和高级路由（如确认有产品优先级）
