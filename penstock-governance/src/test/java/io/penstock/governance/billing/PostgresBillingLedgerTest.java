@@ -100,6 +100,31 @@ class PostgresBillingLedgerTest {
     }
 
     @Test
+    void resolutionMapsAuditedRecoveryParametersWithoutLeakingEvidence() {
+        var ledger = ledger();
+        var command = new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                ResolutionCommand.Action.SETTLE, ResolutionCommand.Reason.PROVIDER_CONFIRMED, "c".repeat(64), 5, 3);
+        StepVerifier.create(ledger.resolve(command)).expectNextCount(1).verifyComplete();
+        assertThat(command.toString()).doesNotContain(command.evidenceDigest(), command.actorId().toString());
+        for (var values : List.of(new long[]{-1, 0}, new long[]{1_000_001, 0}, new long[]{0, -1}, new long[]{0, 1_000_001})) {
+            assertThatThrownBy(() -> new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                    ResolutionCommand.Action.SETTLE, ResolutionCommand.Reason.PROVIDER_CONFIRMED, "c".repeat(64), values[0], values[1]))
+                    .isInstanceOf(BillingException.class);
+        }
+        assertThatThrownBy(() -> new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                ResolutionCommand.Action.SETTLE, ResolutionCommand.Reason.PROVIDER_CONFIRMED, "bad", 0, 0))
+                .isInstanceOf(BillingException.class);
+        assertThatThrownBy(() -> new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                ResolutionCommand.Action.SETTLE, ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 0, 0))
+                .isInstanceOf(BillingException.class);
+        assertThatThrownBy(() -> new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                ResolutionCommand.Action.WAIVE, ResolutionCommand.Reason.PROVIDER_CONFIRMED, "c".repeat(64), 0, 0))
+                .isInstanceOf(BillingException.class);
+        assertThat(new ResolutionCommand(tenant, request, UUID.randomUUID(), UUID.randomUUID(),
+                ResolutionCommand.Action.WAIVE, ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 0, 0)).isNotNull();
+    }
+
+    @Test
     void databaseBusinessErrorsAreMappedWithoutDriverDetailsOrCause() {
         var ledger = ledger();
         for (var code : BillingException.Code.values()) {

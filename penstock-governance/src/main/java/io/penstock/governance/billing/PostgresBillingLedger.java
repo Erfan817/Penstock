@@ -62,6 +62,15 @@ public final class PostgresBillingLedger {
                 .bind("output", output).bind("complete", complete), PostgresBillingLedger::reservation);
     }
 
+    /** Caller must authorize the actor and preserve the external evidence referenced by the digest. */
+    public Mono<BillingReservation> resolve(ResolutionCommand command) {
+        return one(() -> database.sql("SELECT * FROM billing.resolve_unknown(:tenant,:request,:operation,:actor,:action,:reason,:evidence,:input,:output)")
+                .bind("tenant", command.tenantId()).bind("request", command.requestId()).bind("operation", command.operationId())
+                .bind("actor", command.actorId()).bind("action", command.action().name()).bind("reason", command.reason().name())
+                .bind("evidence", command.evidenceDigest()).bind("input", command.inputTokens()).bind("output", command.outputTokens()),
+                PostgresBillingLedger::reservation);
+    }
+
     public Mono<BillingReservation> request(UUID tenant, UUID request) {
         return one(() -> database.sql("SELECT * FROM billing.request WHERE tenant_id=:tenant AND request_id=:request")
                 .bind("tenant", tenant).bind("request", request), PostgresBillingLedger::reservation);

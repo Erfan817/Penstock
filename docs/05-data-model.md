@@ -30,6 +30,7 @@
 | `billing.checkpoint` | 每请求连续序号 1–4096，累计完整 input/output token 计数，final_usage 表示最终证据，无正文 |
 | `billing.credit` | tenant_id / operation_id 唯一，正额入账，相同操作号不得改变金额 |
 | `billing.event` | 非分区 UUID 主键，tenant_id / operation_id / kind / sequence 唯一，余额与冻结变动在同事务写入 |
+| `billing.resolution` | V2 增量迁移，一次 UNKNOWN 处置对应稳定 operation_id、actor_id、SETTLE / WAIVE、固定原因和证据摘要，只追加且与财务变动同事务 |
 
 所有变更调用数据库事务函数，锁顺序为账户后请求。预扣检查可用余额，输入与输出费用分别向上取整，使用 NUMERIC 中间结果避免 BIGINT 乘法溢出。最终结算不超过已持久预扣上限，不自动负余额扣款。事件、检查点和入账历史设置禁止 UPDATE/DELETE 的触发器。部署仍需采用非表所有者的最小权限角色，触发器不能约束超级用户。
 

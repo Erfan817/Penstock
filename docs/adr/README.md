@@ -18,6 +18,7 @@
 | [0010](./0010-config-release-and-rollback.md) | 配置验证、发布与回滚 | Proposed | 2026-12-23 |
 | [0011](./0011-supported-runtime-security-baseline.md) | 受支持运行时与跨平台构建校验 | Accepted | 2026-12-24 |
 | [0012](./0012-postgresql-durable-billing.md) | 持久账务采用 PostgreSQL 权威事务 | Accepted，组件已测试，收费接入待实现 | 2026-12-24 |
+| [0013](./0013-audited-unknown-resolution.md) | 未知账务处置须审计并保持调用冻结 | Accepted，内部组件，不开放 HTTP | 2026-12-24 |
 
 ## 模板
 

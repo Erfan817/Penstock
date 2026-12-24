@@ -32,10 +32,12 @@ class PostgresBillingLedgerIT {
 
     @BeforeAll
     static void migrate() throws Exception {
-        try (var resource = PostgresBillingLedgerIT.class.getResourceAsStream("/db/billing/V1__durable_billing.sql")) {
-            assertThat(resource).isNotNull();
-            try (var connection = jdbc(); var statement = connection.createStatement()) {
-                statement.execute(new String(resource.readAllBytes(), StandardCharsets.UTF_8));
+        for (var migration : List.of("V1__durable_billing.sql", "V2__audited_resolution.sql")) {
+            try (var resource = PostgresBillingLedgerIT.class.getResourceAsStream("/db/billing/" + migration)) {
+                assertThat(resource).isNotNull();
+                try (var connection = jdbc(); var statement = connection.createStatement()) {
+                    statement.execute(new String(resource.readAllBytes(), StandardCharsets.UTF_8));
+                }
             }
         }
         ledger = newLedger();
@@ -127,6 +129,108 @@ class PostgresBillingLedgerIT {
         assertThat(ledger.request(other, UUID.randomUUID()).block()).isNull();
         invariant(tenant);
         invariant(other);
+    }
+
+    @Test
+    void unknownOrExpiredPeerBlocksPreviouslyReservedDispatch() throws Exception {
+        UUID tenant = funded(100);
+        UUID uncertain = UUID.randomUUID(), pending = UUID.randomUUID();
+        ledger.reserve(command(tenant, uncertain, 2, 3, 600)).block();
+        ledger.reserve(command(tenant, pending, 2, 3, 600)).block();
+        ledger.dispatch(tenant, uncertain).block();
+        ledger.markUnknown(tenant, uncertain).block();
+        expect(ledger.dispatch(tenant, pending), BillingException.Code.UNCERTAIN);
+        assertThat(ledger.request(tenant, pending).block().state()).isEqualTo(BillingReservation.State.RESERVED);
+        ledger.release(tenant, pending).block();
+        invariant(tenant);
+
+        UUID other = funded(100), expired = UUID.randomUUID(), ready = UUID.randomUUID();
+        ledger.reserve(command(other, expired, 2, 3, 600)).block();
+        ledger.reserve(command(other, ready, 2, 3, 600)).block();
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("UPDATE billing.request SET expires_at=clock_timestamp()-interval '1 second' WHERE tenant_id='"
+                    + other + "' AND request_id='" + expired + "'");
+        }
+        expect(ledger.dispatch(other, ready), BillingException.Code.UNCERTAIN);
+        ledger.release(other, expired).block();
+        assertThat(ledger.dispatch(other, ready).block().state()).isEqualTo(BillingReservation.State.DISPATCHED);
+        invariant(other);
+    }
+
+    @Test
+    void providerConfirmedResolutionIsAuditedIdempotentAndUnfreezesOnlyResolvedTenant() throws Exception {
+        UUID tenant = funded(100), request = UUID.randomUUID(), operation = UUID.randomUUID(), actor = UUID.randomUUID();
+        ledger.reserve(command(tenant, request, 10, 20, 600)).block();
+        ledger.dispatch(tenant, request).block();
+        ledger.checkpoint(tenant, request, 1, 5, 2, false).block();
+        ledger.markUnknown(tenant, request).block();
+        var resolution = new ResolutionCommand(tenant, request, operation, actor, ResolutionCommand.Action.SETTLE,
+                ResolutionCommand.Reason.PROVIDER_CONFIRMED, "c".repeat(64), 5, 3);
+        var results = Flux.range(0, 12).flatMap(index -> newLedger().resolve(resolution), 6).collectList().block();
+        assertThat(results).allSatisfy(value -> {
+            assertThat(value.state()).isEqualTo(BillingReservation.State.SETTLED);
+            assertThat(value.costMicros()).isEqualTo(8);
+        });
+        assertThat(ledger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 92, 0));
+        assertThat(count(tenant, "kind='SETTLE'")).isEqualTo(1);
+        assertThat(count(tenant, "kind='RESOLVE'")).isEqualTo(1);
+        expect(ledger.resolve(new ResolutionCommand(tenant, request, operation, actor, ResolutionCommand.Action.SETTLE,
+                ResolutionCommand.Reason.PROVIDER_CONFIRMED, "d".repeat(64), 5, 3)), BillingException.Code.CONFLICT);
+        expect(ledger.resolve(new ResolutionCommand(tenant, request, UUID.randomUUID(), actor, ResolutionCommand.Action.SETTLE,
+                ResolutionCommand.Reason.PROVIDER_CONFIRMED, "c".repeat(64), 5, 3)), BillingException.Code.CONFLICT);
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            assertThatThrownBy(() -> statement.execute("UPDATE billing.resolution SET input_tokens=0 WHERE tenant_id='" + tenant + "'"))
+                    .isInstanceOf(java.sql.SQLException.class);
+            assertThatThrownBy(() -> statement.execute("DELETE FROM billing.resolution WHERE tenant_id='" + tenant + "'"))
+                    .isInstanceOf(java.sql.SQLException.class);
+        }
+        assertThat(ledger.reserve(command(tenant, UUID.randomUUID(), 1, 1, 600)).block()).isNotNull();
+        invariant(tenant);
+    }
+
+    @Test
+    void explicitWaiverRetainsUsageAndOtherUnknownsStillBlockDispatch() throws Exception {
+        UUID tenant = funded(100), first = UUID.randomUUID(), second = UUID.randomUUID(), pending = UUID.randomUUID();
+        for (UUID id : List.of(first, second, pending)) { ledger.reserve(command(tenant, id, 10, 20, 600)).block(); }
+        ledger.dispatch(tenant, first).block();
+        ledger.dispatch(tenant, second).block();
+        ledger.checkpoint(tenant, first, 1, 5, 2, false).block();
+        ledger.markUnknown(tenant, first).block();
+        ledger.markUnknown(tenant, second).block();
+        UUID operation = UUID.randomUUID(), actor = UUID.randomUUID();
+        expect(ledger.resolve(new ResolutionCommand(tenant, first, operation, actor, ResolutionCommand.Action.WAIVE,
+                ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 5, 3)), BillingException.Code.CONFLICT);
+        expect(ledger.resolve(new ResolutionCommand(tenant, first, operation, actor, ResolutionCommand.Action.SETTLE,
+                ResolutionCommand.Reason.PROVIDER_CONFIRMED, "c".repeat(64), 4, 2)), BillingException.Code.CONFLICT);
+        var waiver = new ResolutionCommand(tenant, first, operation, actor, ResolutionCommand.Action.WAIVE,
+                ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 5, 2);
+        assertThat(ledger.resolve(waiver).block().costMicros()).isZero();
+        assertThat(ledger.resolve(waiver).block().inputTokens()).isEqualTo(5);
+        expect(ledger.dispatch(tenant, pending), BillingException.Code.UNCERTAIN);
+        expect(ledger.resolve(new ResolutionCommand(tenant, second, operation, actor, ResolutionCommand.Action.WAIVE,
+                ResolutionCommand.Reason.CUSTOMER_WAIVER, "c".repeat(64), 0, 0)), BillingException.Code.CONFLICT);
+        assertThat(ledger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 60));
+        invariant(tenant);
+    }
+
+    @Test
+    void resolutionEventFailureRollsBackDecisionAndFinancialEffects() throws Exception {
+        UUID tenant = funded(100), request = UUID.randomUUID(), operation = UUID.randomUUID();
+        ledger.reserve(command(tenant, request, 10, 20, 600)).block();
+        ledger.dispatch(tenant, request).block();
+        ledger.markUnknown(tenant, request).block();
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("INSERT INTO billing.event(tenant_id,operation_id,kind) VALUES ('" + tenant + "','" + operation + "','RESOLVE')");
+        }
+        expect(ledger.resolve(new ResolutionCommand(tenant, request, operation, UUID.randomUUID(), ResolutionCommand.Action.SETTLE,
+                ResolutionCommand.Reason.PROVIDER_CONFIRMED, "c".repeat(64), 5, 3)), BillingException.Code.UNAVAILABLE);
+        assertThat(ledger.request(tenant, request).block().state()).isEqualTo(BillingReservation.State.UNKNOWN);
+        assertThat(ledger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 30));
+        try (var connection = jdbc(); var statement = connection.createStatement(); var result = statement.executeQuery(
+                "SELECT count(*) FROM billing.resolution WHERE tenant_id='" + tenant + "'")) {
+            result.next(); assertThat(result.getInt(1)).isZero();
+        }
+        invariant(tenant);
     }
 
     @Test

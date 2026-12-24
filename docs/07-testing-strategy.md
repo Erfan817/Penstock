@@ -50,6 +50,7 @@ CI 同时使用 `scripts/smoke_gateway.py` 启动最终 JAR 与回环模拟上�
 - 客户端断流（`doOnCancel`）与上游异常（`doOnError`）都触发一次结算。
 - 上游无 usage 时 JTokkit 估算；`stream_options.include_usage` 注入与降级。
 - LedgerWriter：批量写入、崩溃后 `XAUTOCLAIM` 认领、重复消息幂等落库。
+- UNKNOWN 人工处置测试覆盖确认用量结算、显式费用豁免、操作者/操作号/证据摘要固定、并发重复处置、审计不可修改、事件失败整体回滚。租户存在 UNKNOWN 或过期未恢复请求时，之前取得的预扣也不能开始新 DISPATCH。
 - 账务依赖不可用或提交结果不明时拒绝新计费请求。真实 PG 测试终止未提交事务连接、制造事件唯一约束冲突并强制停止数据库进程，验证回滚和恢复。只读返回、元数据错误映射与超时取消另有单元测试。账务不提供 FAIL_OPEN。Redis 限流故障策略另行验证。
 
 ### 2.4 MCP（FR-4）
