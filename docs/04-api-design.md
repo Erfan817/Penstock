@@ -294,7 +294,7 @@ POST /admin/api/v1/tenants/12/quota-adjustments
 }
 ```
 
-调整流程：先执行 Redis `INCRBY` 更新余额（Redis 不可用则直接返回 `503 DEPENDENCY_UNAVAILABLE`，不落库），再插入 `quota_topup` 记录；若 PG 写入失败则补偿回滚 Redis 余额并返回错误，保证不出现半成功状态。
+该管理 API 尚未实现。按 ADR-0012，后续调整必须在 PostgreSQL 单事务中更新权威账户并追加稳定操作号的账务记录。同一操作号同参数返回已有结果，参数不同返回冲突。不能跨 Redis 与 PG 补偿后宣称原子完成。当前独立组件只提供内部 `credit` 正额入账，管理角色、人工调账、原因审计与负额调整将在控制面接入时补齐。
 
 ---
 

@@ -58,6 +58,29 @@ jobs:
           POSTGRES_PASSWORD: test-postgres-password
         run: docker compose -f deploy/docker-compose.yml config --quiet
 
+  billing:
+    name: durable billing integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: verify real PostgreSQL transactions and crash recovery
+        run: bash ./mvnw -B -ntp -pl penstock-governance -am -Pbilling-integration clean verify
+      - name: upload billing reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: billing-integration-reports
+          path: |
+            penstock-governance/target/surefire-reports/**
+            penstock-governance/target/site/jacoco/**
+          retention-days: 14
+
   secrets:
     name: secret scan
     runs-on: ubuntu-latest

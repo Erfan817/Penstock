@@ -1,0 +1,304 @@
+package io.penstock.governance.billing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+import io.r2dbc.spi.ConnectionFactories;
+import io.r2dbc.spi.ConnectionFactoryOptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
+
+/** Real transactions on a durable PostgreSQL primary. Enabled by -Pbilling-integration. */
+@Testcontainers
+class PostgresBillingLedgerIT {
+    @Container
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16-alpine")
+            .withDatabaseName("billing_test").withUsername("test_billing")
+            .withPassword(UUID.randomUUID().toString())
+            .withCommand("postgres", "-c", "fsync=on", "-c", "full_page_writes=on", "-c", "synchronous_commit=on");
+    static PostgresBillingLedger ledger;
+
+    @BeforeAll
+    static void migrate() throws Exception {
+        try (var resource = PostgresBillingLedgerIT.class.getResourceAsStream("/db/billing/V1__durable_billing.sql")) {
+            assertThat(resource).isNotNull();
+            try (var connection = jdbc(); var statement = connection.createStatement()) {
+                statement.execute(new String(resource.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        }
+        ledger = newLedger();
+        StepVerifier.setDefaultTimeout(Duration.ofSeconds(20));
+    }
+
+    @Test
+    void accountCreditAndReserveAreDurableAndIdempotent() throws Exception {
+        UUID tenant = funded(100);
+        UUID credit = UUID.randomUUID();
+        assertThat(ledger.credit(tenant, credit, 20).block().balanceMicros()).isEqualTo(120);
+        assertThat(ledger.credit(tenant, credit, 20).block().balanceMicros()).isEqualTo(120);
+        expect(ledger.credit(tenant, credit, 21), BillingException.Code.CONFLICT);
+        var command = command(tenant, UUID.randomUUID(), 10, 20, 600);
+        assertThat(ledger.reserve(command).block().reservedMicros()).isEqualTo(30);
+        assertThat(newLedger().reserve(command).block().reservedMicros()).isEqualTo(30);
+        assertThat(newLedger().account(tenant).block().availableMicros()).isEqualTo(90);
+        expect(ledger.reserve(new ReserveCommand(tenant, command.requestId(), "b".repeat(64), 10, 20,
+                1_000_000, 1_000_000, 600)), BillingException.Code.CONFLICT);
+        invariant(tenant);
+    }
+
+    @Test
+    void concurrentReservationsCannotOverspendAndSettlementIsIdempotent() throws Exception {
+        UUID tenant = funded(100);
+        var results = Flux.range(0, 30).flatMap(index -> ledger.reserve(command(tenant, UUID.randomUUID(), 0, 10, 600))
+                .map(value -> true).onErrorResume(error -> {
+                    assertCode(error, BillingException.Code.QUOTA);
+                    return Mono.just(false);
+                }), 12).collectList().block();
+        assertThat(results.stream().filter(Boolean::booleanValue).count()).isEqualTo(10);
+        assertThat(ledger.account(tenant).block().availableMicros()).isZero();
+        invariant(tenant);
+    }
+
+    @Test
+    void finalEvidenceAndSettlementAreAtomicAndReplaysCannotDoubleCharge() throws Exception {
+        UUID tenant = funded(100);
+        var command = command(tenant, UUID.randomUUID(), 10, 20, 600);
+        ledger.reserve(command).block();
+        ledger.dispatch(tenant, command.requestId()).block();
+        expect(ledger.dispatch(tenant, command.requestId()), BillingException.Code.CONFLICT);
+        ledger.checkpoint(tenant, command.requestId(), 1, 5, 2, false).block();
+        ledger.checkpoint(tenant, command.requestId(), 1, 5, 2, false).block();
+        expect(ledger.checkpoint(tenant, command.requestId(), 1, 5, 3, false), BillingException.Code.CONFLICT);
+        expect(ledger.checkpoint(tenant, command.requestId(), 3, 5, 3, false), BillingException.Code.CONFLICT);
+        expect(ledger.checkpoint(tenant, command.requestId(), 2, 4, 3, false), BillingException.Code.CONFLICT);
+        expect(ledger.checkpoint(tenant, command.requestId(), 2, 5, 21, true), BillingException.Code.CONFLICT);
+        ledger.checkpoint(tenant, command.requestId(), 2, 5, 3, true).block();
+        var settlements = Flux.range(0, 20).flatMap(index -> newLedger().settle(tenant, command.requestId()), 8)
+                .collectList().block();
+        assertThat(settlements).allSatisfy(result -> assertThat(result.costMicros()).isEqualTo(8));
+        assertThat(ledger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 92, 0));
+        assertThat(count(tenant, "kind='SETTLE'")).isEqualTo(1);
+        invariant(tenant);
+    }
+
+    @Test
+    void releaseOnlyAppliesBeforeDispatchAndDoesNotDeleteRecoveryEvidence() throws Exception {
+        UUID tenant = funded(100);
+        UUID request = UUID.randomUUID();
+        ledger.reserve(command(tenant, request, 10, 20, 600)).block();
+        assertThat(ledger.release(tenant, request).block().state()).isEqualTo(BillingReservation.State.RELEASED);
+        assertThat(ledger.release(tenant, request).block().state()).isEqualTo(BillingReservation.State.RELEASED);
+        expect(ledger.dispatch(tenant, request), BillingException.Code.CONFLICT);
+        UUID dispatched = UUID.randomUUID();
+        ledger.reserve(command(tenant, dispatched, 10, 20, 600)).block();
+        ledger.dispatch(tenant, dispatched).block();
+        expect(ledger.release(tenant, dispatched), BillingException.Code.CONFLICT);
+        expect(ledger.settle(tenant, dispatched), BillingException.Code.CONFLICT);
+        assertThat(ledger.request(tenant, request).block().costMicros()).isZero();
+        invariant(tenant);
+    }
+
+    @Test
+    void unknownRequestsKeepHoldsAndBlockNewCallsWithoutAffectingOtherTenants() throws Exception {
+        UUID tenant = funded(100);
+        UUID request = UUID.randomUUID();
+        ledger.reserve(command(tenant, request, 10, 20, 600)).block();
+        ledger.dispatch(tenant, request).block();
+        ledger.markUnknown(tenant, request).block();
+        ledger.markUnknown(tenant, request).block();
+        assertThat(ledger.request(tenant, request).block().state()).isEqualTo(BillingReservation.State.UNKNOWN);
+        assertThat(ledger.account(tenant).block().heldMicros()).isEqualTo(30);
+        expect(ledger.reserve(command(tenant, UUID.randomUUID(), 0, 1, 600)), BillingException.Code.UNCERTAIN);
+        expect(ledger.checkpoint(tenant, request, 1, 0, 0, true), BillingException.Code.CONFLICT);
+        UUID other = funded(100);
+        assertThat(ledger.reserve(command(other, request, 0, 1, 600)).block().state()).isEqualTo(BillingReservation.State.RESERVED);
+        assertThat(ledger.request(other, UUID.randomUUID()).block()).isNull();
+        invariant(tenant);
+        invariant(other);
+    }
+
+    @Test
+    void recoveryReleasesUndispatchedSettlesEvidenceAndFreezesUnknowns() throws Exception {
+        UUID tenant = funded(100);
+        UUID undispatched = UUID.randomUUID(), dispatched = UUID.randomUUID(), evidenced = UUID.randomUUID();
+        for (UUID id : List.of(undispatched, dispatched, evidenced)) { ledger.reserve(command(tenant, id, 2, 3, 600)).block(); }
+        ledger.dispatch(tenant, dispatched).block();
+        ledger.dispatch(tenant, evidenced).block();
+        ledger.checkpoint(tenant, evidenced, 1, 1, 2, true).block();
+        expire(tenant);
+        expect(ledger.reserve(command(tenant, UUID.randomUUID(), 0, 1, 600)), BillingException.Code.UNCERTAIN);
+        assertThat(ledger.recoverExpired(1).collectList().block()).hasSize(1);
+        ledger.recoverExpired(256).collectList().block();
+        assertThat(ledger.recoverExpired(256).collectList().block()).isEmpty();
+        assertThat(ledger.request(tenant, undispatched).block().state()).isEqualTo(BillingReservation.State.RELEASED);
+        assertThat(ledger.request(tenant, dispatched).block().state()).isEqualTo(BillingReservation.State.UNKNOWN);
+        assertThat(ledger.request(tenant, evidenced).block().state()).isEqualTo(BillingReservation.State.SETTLED);
+        assertThat(ledger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 97, 5));
+        invariant(tenant);
+    }
+
+    @Test
+    void appendOnlyHistoryRejectsMutationAndFailedEventRollsBackAccount() throws Exception {
+        UUID tenant = funded(100);
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            assertThatThrownBy(() -> statement.execute("UPDATE billing.event SET balance_delta=0 WHERE tenant_id='" + tenant + "'"))
+                    .isInstanceOf(java.sql.SQLException.class);
+            assertThatThrownBy(() -> statement.execute("DELETE FROM billing.credit WHERE tenant_id='" + tenant + "'"))
+                    .isInstanceOf(java.sql.SQLException.class);
+            // Inject a deliberate event uniqueness conflict after the account update in reserve.
+            UUID request = UUID.randomUUID();
+            statement.execute("INSERT INTO billing.event(tenant_id,operation_id,kind) VALUES ('" + tenant + "','" + request + "','RESERVE')");
+            expect(ledger.reserve(command(tenant, request, 10, 20, 600)), BillingException.Code.UNAVAILABLE);
+            assertThat(ledger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 0));
+            assertThat(ledger.request(tenant, request).block()).isNull();
+        }
+    }
+
+    @Test
+    void connectionTerminationRollsBackUncommittedChangesButPreservesConfirmedWrites() throws Exception {
+        UUID tenant = funded(100);
+        UUID request = UUID.randomUUID();
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            statement.execute("SELECT * FROM billing.reserve('" + tenant + "','" + request + "','" + "a".repeat(64)
+                    + "',10,20,1000000,1000000,600)");
+            int pid;
+            try (var result = statement.executeQuery("SELECT pg_backend_pid()")) { result.next(); pid = result.getInt(1); }
+            try (var killer = jdbc(); var kill = killer.createStatement()) { kill.execute("SELECT pg_terminate_backend(" + pid + ")"); }
+            assertThatThrownBy(connection::commit).isInstanceOf(java.sql.SQLException.class);
+        }
+        assertThat(newLedger().request(tenant, request).block()).isNull();
+        assertThat(newLedger().account(tenant).block().heldMicros()).isZero();
+        ledger.reserve(command(tenant, request, 10, 20, 600)).block();
+        assertThat(newLedger().request(tenant, request).block().reservedMicros()).isEqualTo(30);
+        invariant(tenant);
+    }
+
+    @Test
+    void databaseProcessRestartRetainsConfirmedCreditHoldAndUsage() throws Exception {
+        UUID tenant = funded(100);
+        UUID request = UUID.randomUUID();
+        ledger.reserve(command(tenant, request, 10, 20, 600)).block();
+        ledger.dispatch(tenant, request).block();
+        ledger.checkpoint(tenant, request, 1, 5, 3, true).block();
+        // SIGKILL forces crash recovery on the same durable container filesystem.
+        POSTGRES.getDockerClient().killContainerCmd(POSTGRES.getContainerId()).withSignal("KILL").exec();
+        try {
+            expect(ledger.credit(tenant, UUID.randomUUID(), 1), BillingException.Code.UNAVAILABLE);
+        } finally {
+            POSTGRES.getDockerClient().startContainerCmd(POSTGRES.getContainerId()).exec();
+        }
+        // Docker may remap the published random port on container restart.
+        // Query fresh inspection data rather than Testcontainers' cached startup mapping.
+        org.rnorth.ducttape.unreliables.Unreliables.retryUntilSuccess(30, java.util.concurrent.TimeUnit.SECONDS, () -> {
+            try (var connection = jdbc(); var statement = connection.createStatement()) { statement.execute("SELECT 1"); }
+            return true;
+        });
+        var restored = newLedger();
+        ledger = restored;
+        assertThat(restored.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 30));
+        assertThat(restored.request(tenant, request).block().state()).isEqualTo(BillingReservation.State.EVIDENCED);
+        assertThat(restored.settle(tenant, request).block().costMicros()).isEqualTo(8);
+        invariant(tenant);
+    }
+
+    @Test
+    void boundedParametersAndMissingRecordsReturnStableErrors() throws Exception {
+        UUID tenant = funded(10);
+        expect(ledger.credit(tenant, UUID.randomUUID(), 0), BillingException.Code.INVALID);
+        expect(ledger.credit(UUID.randomUUID(), UUID.randomUUID(), 1), BillingException.Code.ACCOUNT_MISSING);
+        expect(ledger.dispatch(tenant, UUID.randomUUID()), BillingException.Code.REQUEST_MISSING);
+        expect(ledger.checkpoint(tenant, UUID.randomUUID(), 0, 0, 0, false), BillingException.Code.INVALID);
+        expect(ledger.recoverExpired(0).then(), BillingException.Code.INVALID);
+        expect(ledger.recoverExpired(257).then(), BillingException.Code.INVALID);
+        UUID request = UUID.randomUUID();
+        var rounding = new ReserveCommand(tenant, request, "a".repeat(64), 1, 1, 1, 1, 600);
+        assertThat(ledger.reserve(rounding).block().reservedMicros()).isEqualTo(2);
+        ledger.dispatch(tenant, request).block();
+        ledger.checkpoint(tenant, request, 1, 1, 1, true).block();
+        assertThat(ledger.markUnknown(tenant, request).block().state()).isEqualTo(BillingReservation.State.SETTLED);
+        assertThat(ledger.settle(tenant, request).block().costMicros()).isEqualTo(2);
+        expect(ledger.reserve(new ReserveCommand(tenant, UUID.randomUUID(), "a".repeat(64), 1_000_000, 1_000_000,
+                Long.MAX_VALUE, Long.MAX_VALUE, 600)), BillingException.Code.INVALID);
+        invariant(tenant);
+    }
+
+    private static UUID funded(long amount) {
+        UUID tenant = UUID.randomUUID();
+        ledger.openAccount(tenant).block();
+        ledger.openAccount(tenant).block();
+        ledger.credit(tenant, UUID.randomUUID(), amount).block();
+        return tenant;
+    }
+
+    private static ReserveCommand command(UUID tenant, UUID request, long input, long output, int lease) {
+        return new ReserveCommand(tenant, request, "a".repeat(64), input, output, 1_000_000, 1_000_000, lease);
+    }
+
+    private static Connection jdbc() throws Exception {
+        return DriverManager.getConnection("jdbc:postgresql://" + POSTGRES.getHost() + ":" + mappedPort()
+                + "/" + POSTGRES.getDatabaseName() + "?connectTimeout=2&socketTimeout=5", POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static int mappedPort() {
+        var info = POSTGRES.getDockerClient().inspectContainerCmd(POSTGRES.getContainerId()).exec();
+        var bindings = info.getNetworkSettings().getPorts().getBindings()
+                .get(com.github.dockerjava.api.model.ExposedPort.tcp(5432));
+        return Integer.parseInt(bindings[0].getHostPortSpec());
+    }
+
+    private static PostgresBillingLedger newLedger() {
+        var options = ConnectionFactoryOptions.builder().option(ConnectionFactoryOptions.DRIVER, "postgresql")
+                .option(ConnectionFactoryOptions.HOST, POSTGRES.getHost()).option(ConnectionFactoryOptions.PORT, mappedPort())
+                .option(ConnectionFactoryOptions.DATABASE, POSTGRES.getDatabaseName()).option(ConnectionFactoryOptions.USER, POSTGRES.getUsername())
+                .option(ConnectionFactoryOptions.PASSWORD, POSTGRES.getPassword()).build();
+        return new PostgresBillingLedger(ConnectionFactories.get(options));
+    }
+
+    private static void expire(UUID tenant) throws Exception {
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("UPDATE billing.request SET expires_at=clock_timestamp()-interval '1 second' WHERE tenant_id='" + tenant + "'");
+        }
+    }
+
+    private static long count(UUID tenant, String predicate) throws Exception {
+        try (var connection = jdbc(); var statement = connection.createStatement();
+                var result = statement.executeQuery("SELECT count(*) FROM billing.event WHERE tenant_id='" + tenant + "' AND " + predicate)) {
+            result.next(); return result.getLong(1);
+        }
+    }
+
+    private static void invariant(UUID tenant) throws Exception {
+        try (var connection = jdbc(); var statement = connection.createStatement();
+                var result = statement.executeQuery("SELECT a.balance_micros,a.held_micros,"
+                        + "(SELECT coalesce(sum(balance_delta),0) FROM billing.event e WHERE e.tenant_id=a.tenant_id),"
+                        + "(SELECT coalesce(sum(held_delta),0) FROM billing.event e WHERE e.tenant_id=a.tenant_id),"
+                        + "(SELECT coalesce(sum(reserved_micros),0) FROM billing.request r WHERE r.tenant_id=a.tenant_id AND r.state NOT IN ('SETTLED','RELEASED')) "
+                        + "FROM billing.account a WHERE tenant_id='" + tenant + "'")) {
+            result.next();
+            assertThat(result.getLong(1)).isEqualTo(result.getLong(3));
+            assertThat(result.getLong(2)).isEqualTo(result.getLong(4)).isEqualTo(result.getLong(5));
+        }
+    }
+
+    private static void expect(Mono<?> result, BillingException.Code code) {
+        StepVerifier.create(result).expectErrorSatisfies(error -> assertCode(error, code)).verify();
+    }
+
+    private static void assertCode(Throwable failure, BillingException.Code code) {
+        assertThat(failure).isInstanceOf(BillingException.class).hasNoCause();
+        assertThat(((BillingException) failure).code()).isEqualTo(code);
+    }
+}

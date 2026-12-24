@@ -19,6 +19,24 @@
 
 ## 2. PostgreSQL 表结构（DDL 草案）
 
+### 2.0 已实现的独立持久账务组件
+
+按 ADR-0012，权威账务使用 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`。该独立命名空间迁移尚未由 bootstrap 自动执行，也未接入开发调用入口。本文其余 `tenant.balance_micros` 快照、Redis 权威余额、TTL 预扣与 Stream 写账部分为已被替代的历史草案，不能用于收费部署。
+
+| 对象 | 实际约束 |
+| --- | --- |
+| `billing.account` | UUID tenant_id，BIGINT 账面余额和冻结额，0 ≤ held ≤ balance |
+| `billing.request` | 复合主键 tenant_id / request_id，不可变请求摘要、用量上下限与价格快照，持久状态和恢复期限 |
+| `billing.checkpoint` | 每请求连续序号 1–4096，累计完整 input/output token 计数，final_usage 表示最终证据，无正文 |
+| `billing.credit` | tenant_id / operation_id 唯一，正额入账，相同操作号不得改变金额 |
+| `billing.event` | 非分区 UUID 主键，tenant_id / operation_id / kind / sequence 唯一，余额与冻结变动在同事务写入 |
+
+所有变更调用数据库事务函数，锁顺序为账户后请求。预扣检查可用余额，输入与输出费用分别向上取整，使用 NUMERIC 中间结果避免 BIGINT 乘法溢出。最终结算不超过已持久预扣上限，不自动负余额扣款。事件、检查点和入账历史设置禁止 UPDATE/DELETE 的触发器。部署仍需采用非表所有者的最小权限角色，触发器不能约束超级用户。
+
+恢复没有删除记录的 TTL。过期 RESERVED 只能在确认尚未 DISPATCHED 时释放，EVIDENCED 幂等结算，其他已调用但无法确定的请求进入 UNKNOWN 并保留冻结额。扫描批次最多 256，未知或未恢复的过期请求阻止同租户新预扣。查询缺失请求返回 empty，不能当作已结算。
+
+不变式为账户余额等于事件 balance_delta 总和，账户冻结额等于事件 held_delta 总和及所有非终态请求 reserved_micros 总和。应在同一数据库快照中对账。跨月投影必须以非分区事件 ID 去重，不能依赖分区键唯一约束实现全局去重。
+
 ### 2.1 租户、管理员与 Virtual Key
 
 ```sql
@@ -313,6 +331,8 @@ CREATE INDEX idx_admin_audit_time ON admin_audit_log(created_at DESC);
 
 ## 3. Redis 键空间与 Lua 设计
 
+本节余额、预扣、结算及账单 Stream 内容为 ADR-0012 替代的历史草案，尚未实现。Redis 不再是权威账务存储，当前只保留限流、缓存与通知方向。实际账务表和函数见 §2.0。
+
 ### 3.1 键空间
 
 | Key 模式 | 类型 | TTL | 说明 |
@@ -437,6 +457,8 @@ Reconcile 成功后，由调用方执行 `XADD pen:ledger:stream MAXLEN ~ 100000
 ---
 
 ## 4. 数据一致性与维护
+
+下表为原 Redis 账务草案。当前财务恢复以 §2.0 的 PG 事务、持久请求及事件不变式为准，余额快照不能替代完整账本。
 
 | 主题 | 方案 |
 | :--- | :--- |

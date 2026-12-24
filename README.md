@@ -91,7 +91,7 @@ flowchart LR
 | `penstock-common` | Canonical IR、SPI 接口、统一错误码、公共 DTO（零框架依赖） | 已建立模块、错误码及首个文本 IR / 协议 SPI 契约，其他能力待实现 |
 | `penstock-protocol` | OpenAI / Anthropic / Gemini 编解码与增量 SSE 状态机 | OpenAI / Anthropic 文本编解码及 SSE 已实现，其他能力待实现 |
 | `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 有界文本转发、顺序 Fallback、超时/取消与受控开发入口已实现，完整治理待实现 |
-| `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 已实现开发模式 Key 校验，生产 Virtual Key / 限流 / 持久账务待实现 |
+| `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 开发 Key 校验与独立 PostgreSQL 持久账务组件已实现，生产 Key / 限流及收费入口接入待实现 |
 | `penstock-mcp` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | 模块骨架 |
 | `penstock-control` | 控制面 REST API、配置热更新广播、统计聚合 | 模块骨架 |
 | `penstock-bootstrap` | Spring Boot 启动入口、自动装配、可观测性暴露、E2E 测试 | 启动入口、探针、指标与安全边界测试已加入 |
@@ -125,6 +125,8 @@ Windows PowerShell 使用 `.\mvnw.cmd clean verify` 和 `curl.exe`。M0 不连�
 # 无需真实 Key，启动最终 JAR 和本地模拟上游，验证八种文本/SSE 组合后自动退出
 python -I scripts/smoke_gateway.py
 ```
+
+持久账务是独立组件，尚未接入收费入口。当前验证范围、真实 PostgreSQL 测试命令和故障边界见 [MVP 增量交付](./docs/10-mvp-progress.md)。
 
 `penstock-ui` 尚未创建，控制台属于 M1。可选依赖服务的启动方式、安全边界与工程进度见 [部署手册](./docs/06-deployment-operations.md) 和 [M0 工程说明](./docs/09-development-baseline.md)。
 

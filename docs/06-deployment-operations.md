@@ -229,6 +229,25 @@ java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar --spri
 
 不需要真实 Key 的打包验证使用 `python -I scripts/smoke_gateway.py`，脚本只启动回环模拟上游和最终 JAR，临时生成测试 Key，覆盖两种入口与两种上游的流式和非流式八种组合。结束后关闭自行启动的进程，不访问真实厂商，也不修改用户的环境配置。
 
+### 3.7 独立持久账务组件与恢复验证
+
+ADR-0012 已将账务权威迁移至 PostgreSQL。§3.2 中 Redis 余额快照、预扣 TTL 和 Stream 财务持久化配置是旧草案，当前账务组件不读取这些配置，也不提供账务 FAIL_OPEN。
+
+当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。生产业务角色不应持有表所有者或超级用户权限。现有开发网关持续显示 unbilled-development。
+
+组件调用超时默认 5 秒，构造器允许 0–30 秒内的正值。预扣恢复期限要求 1–3600 秒，检查点每请求最多 4096 个，恢复批次 1–256。期限不是删除 TTL。PG 必须为权威主库，启用 fsync、full_page_writes，每个写事务强制 synchronous_commit=on。连接池和租户权限将在收费装配时配置。
+
+```bash
+# 需要可用 Docker，测试创建并销毁独立 PostgreSQL，不连接部署数据库
+./mvnw -pl penstock-governance -am -Pbilling-integration clean verify
+```
+
+普通 `clean verify` 运行不依赖 Docker 的适配器单元测试。GitHub Actions 增加独立 Ubuntu 真实账务任务，Docker 缺失会使该任务失败。测试覆盖并发额度、幂等、事件写失败回滚、连接终止与 SIGKILL 后同一数据目录 WAL 恢复。随机测试凭据只用于临时容器。
+
+新增生产依赖 Spring R2DBC 与 PostgreSQL R2DBC 驱动采用 Apache-2.0，驱动间接依赖 SCRAM 采用 BSD-2-Clause，根 POM 将 scram-client / scram-common 锁定 3.3 以修复 CVE-2026-53712。Testcontainers 为 MIT，JDBC 驱动为 BSD-2-Clause，二者仅用于真实存储测试，默认运行路径不引入 JDBC。许可证与漏洞仍以每次 SBOM 和扫描结果复核。
+
+当前实测限定于数据库持久目录完整的单主重启，不能推导主库永久丢失、异步副本提升或全地域故障时 RPO=0。未知提交结果使用同一操作号查询；DISPATCH 不得盲目重试后再次调用上游。UNKNOWN 保留冻结额并阻止租户新预扣，人工调查与解除流程仍待控制面实现。收费链路必须另行验证内容输出前检查点、取消及正常结束前结算，不得据独立组件通过就启用收费。
+
 ## 4. 优雅停机与滚动发布
 
 ```mermaid

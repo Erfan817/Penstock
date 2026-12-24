@@ -31,9 +31,17 @@
         <archunit.version>1.4.1</archunit.version>
         <jacoco.version>0.8.14</jacoco.version>
         <cyclonedx.version>2.9.1</cyclonedx.version>
+        <scram.version>3.3</scram.version>
     </properties>
     <dependencyManagement>
         <dependencies>
+            <!-- Driver transitive security update for CVE-2026-53712. -->
+            <dependency>
+                <groupId>com.ongres.scram</groupId><artifactId>scram-client</artifactId><version>${scram.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.ongres.scram</groupId><artifactId>scram-common</artifactId><version>${scram.version}</version>
+            </dependency>
             <dependency>
                 <groupId>org.jspecify</groupId>
                 <artifactId>jspecify</artifactId>

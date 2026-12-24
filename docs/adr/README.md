@@ -9,14 +9,15 @@
 | [0001](./0001-modular-monolith-and-spi.md) | 模块化单体 + Maven 多模块 + SPI 隔离 | Accepted | 2026-12-22 |
 | [0002](./0002-reactive-data-plane-blocking-control-plane.md) | 数据面全响应式，控制面阻塞 JDBC 且线程隔离 | Accepted | 2026-12-22 |
 | [0003](./0003-canonical-ir-and-protocol-codecs.md) | Canonical IR 置于 `penstock-common`，每协议有状态编解码会话 | Accepted | 2026-12-22 |
-| [0004](./0004-redis-lua-quota-and-stream-ledger.md) | Redis Lua 原子预扣结算 + Redis Stream 持久化账单缓冲 | Accepted | 2026-12-22 |
+| [0004](./0004-redis-lua-quota-and-stream-ledger.md) | Redis Lua 原子预扣结算 + Redis Stream 持久化账单缓冲 | 账务部分被 0012 取代 | 2026-12-22 |
 | [0005](./0005-config-hot-reload.md) | Caffeine L1 + 版本化 Pub/Sub 广播 + 周期对账 | Accepted | 2026-12-22 |
 | [0006](./0006-commit-point-fallback.md) | 以“首个内容分片写出”为提交点，之前可跨厂商重试 | Accepted | 2026-12-22 |
 | [0007](./0007-semantic-cache-isolation.md) | 语义缓存严格作用域隔离 + pgvector | Accepted | 2026-12-22 |
 | [0008](./0008-offline-tokenizer-jtokkit.md) | JTokkit 离线计数兜底，上游 usage 优先 | Accepted | 2026-12-22 |
-| [0009](./0009-ledger-event-atomicity.md) | 账务事件原子性与恢复边界 | Proposed | 2026-12-23 |
+| [0009](./0009-ledger-event-atomicity.md) | 账务事件原子性与恢复边界 | 被 0012 取代，完整收费链路待验收 | 2026-12-23 |
 | [0010](./0010-config-release-and-rollback.md) | 配置验证、发布与回滚 | Proposed | 2026-12-23 |
 | [0011](./0011-supported-runtime-security-baseline.md) | 受支持运行时与跨平台构建校验 | Accepted | 2026-12-24 |
+| [0012](./0012-postgresql-durable-billing.md) | 持久账务采用 PostgreSQL 权威事务 | Accepted，组件已测试，收费接入待实现 | 2026-12-24 |
 
 ## 模板
 

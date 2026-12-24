@@ -1,6 +1,6 @@
 # ADR-0004：Redis Lua 原子预扣结算 + Redis Stream 持久化账单缓冲
 
-- 状态：Accepted
+- 状态：Superseded by ADR-0012（账务权威、预扣和结算部分，Redis 限流设计保留）
 - 日期：2026-12-22
 - 关联需求：FR-3.3、FR-3.4、FR-3.5、FR-3.8、NFR-3
 

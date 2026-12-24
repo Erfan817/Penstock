@@ -111,13 +111,13 @@ class DevelopmentGatewayTest {
     @Test
     void keysInCookiesQueriesOrWrongAuthenticationSchemesDoNotAuthorize() {
         for (var value : List.of("Basic ignored", "Bearer wrong", "Bearer ")) {
-            client.get().uri("/v1/models").header("Authorization", value).exchange().expectStatus().isUnauthorized();
+            client.get().uri("/v1/models").header("Authorization", value).exchange().expectStatus().isUnauthorized().expectBody().returnResult();
         }
-        client.get().uri("/v1/models?api_key=ignored").cookie("SESSION", ACCESS).exchange().expectStatus().isUnauthorized();
+        client.get().uri("/v1/models?api_key=ignored").cookie("SESSION", ACCESS).exchange().expectStatus().isUnauthorized().expectBody().returnResult();
         client.get().uri("/v1/models").header("Authorization", "Bearer " + ACCESS, "Bearer " + ACCESS)
-                .exchange().expectStatus().isUnauthorized();
+                .exchange().expectStatus().isUnauthorized().expectBody().returnResult();
         client.post().uri("/v1/messages").header("x-api-key", "wrong")
-                .contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange().expectStatus().isUnauthorized();
+                .contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange().expectStatus().isUnauthorized().expectBody().returnResult();
     }
 
     @Test
@@ -175,9 +175,9 @@ class DevelopmentGatewayTest {
                 .contentType(MediaType.APPLICATION_JSON).bodyValue("{\"model\":\"openai-local\",\"messages\":[],\"tools\":[{}]}")
                 .exchange().expectStatus().isBadRequest().expectBody()
                 .jsonPath("$.error.code").isEqualTo("UNSUPPORTED_CONVERSION");
-        post(Protocol.OPENAI, "missing", false).exchange().expectStatus().isNotFound();
+        post(Protocol.OPENAI, "missing", false).exchange().expectStatus().isNotFound().expectBody().returnResult();
         client.post().uri("/v1/messages").header("x-api-key", ACCESS)
-                .contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange().expectStatus().isBadRequest();
+                .contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange().expectStatus().isBadRequest().expectBody().returnResult();
         assertThat(CALLS).hasValue(0);
     }
 

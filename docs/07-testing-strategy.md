@@ -46,11 +46,11 @@ CI 同时使用 `scripts/smoke_gateway.py` 启动最终 JAR 与回环模拟上�
 
 - Virtual Key 前缀定位、哈希比对、过期/禁用/白名单/端点权限。
 - Lua Reserve：RPM/TPM/余额边界（恰好等于限额、超出 1 个、并发 100 请求仅 50 个成功）。
-- Reconcile 幂等：重复调用返回 `ALREADY_SETTLED`；预扣键过期后 no-op。
+- 持久账务采用 ADR-0012。真实 PG 测试覆盖账户/请求/事件共同提交、并发额度边界、重复预扣/入账/结算、检查点回退/乱序拒绝、跨租户隔离、未知状态保留冻结额、过期有界恢复与同快照对账。查询不到请求不能等同于已结算。
 - 客户端断流（`doOnCancel`）与上游异常（`doOnError`）都触发一次结算。
 - 上游无 usage 时 JTokkit 估算；`stream_options.include_usage` 注入与降级。
 - LedgerWriter：批量写入、崩溃后 `XAUTOCLAIM` 认领、重复消息幂等落库。
-- Redis 不可用：默认 fail-closed 返回 `DEPENDENCY_UNAVAILABLE`；`FAIL_OPEN` 配置生效。
+- 账务依赖不可用或提交结果不明时拒绝新计费请求。真实 PG 测试终止未提交事务连接、制造事件唯一约束冲突并强制停止数据库进程，验证回滚和恢复。只读返回、元数据错误映射与超时取消另有单元测试。账务不提供 FAIL_OPEN。Redis 限流故障策略另行验证。
 
 ### 2.4 MCP（FR-4）
 
@@ -103,9 +103,9 @@ CI 同时使用 `scripts/smoke_gateway.py` 启动最终 JAR 与回环模拟上�
 | 场景 | 期望 |
 | :--- | :--- |
 | Redis 宕机 30s | 按 fail-closed 返回 503；恢复后自动恢复；无数据损坏 |
-| PostgreSQL 宕机 5 分钟 | 数据面正常；Stream 积压；恢复后账单追平 |
+| PostgreSQL 宕机 5 分钟 | 收费链路拒绝新预扣，停止无法持久化证据的计费输出，恢复后按请求状态处理，不通过 Redis 绕过 |
 | 上游随机 429/500/延迟 | Fallback 成功；熔断生效；账单 `fallback_count` 正确 |
-| 网关节点 SIGKILL | 预扣键过期自动退款；其他节点继续服务；MCP 会话可恢复 |
+| 网关节点 SIGKILL | 持久预扣不删除，未调用上游可释放，完整最终证据可结算，结果未知保留冻结额并阻止受影响租户新调用 |
 | Pub/Sub 断连 | 60s 内 epoch 对账自愈 |
 
 ---
@@ -114,7 +114,7 @@ CI 同时使用 `scripts/smoke_gateway.py` 启动最终 JAR 与回环模拟上�
 
 M0 的 `.github/workflows/ci.yml` 已配置 Linux / Windows 的 `clean verify`、ArchUnit、JaCoCo 行覆盖率 80%、CycloneDX SBOM，以及 Gitleaks / Trivy 扫描任务。扫描器在 CI 内处理源码和 SBOM，拉取公开漏洞数据库，不上传源码或依赖清单。远程 CI 是否通过以实际运行记录为准。
 
-M0 尚无协议编解码、数据库与 Redis 访问、控制台代码，因此对应契约、Testcontainers、协议分支覆盖率和前端门禁待功能加入时启用。ArchUnit 对空业务模块允许无匹配类，同时读取子模块 POM 检查声明依赖，避免空骨架被误报为业务边界已充分验证。
+M0 历史基线未包含业务代码。当前已启用协议契约与分支覆盖率，增加独立 Ubuntu 账务任务执行 `-pl penstock-governance -am -Pbilling-integration clean verify`，真实创建 PostgreSQL 并强制重启验证。普通构建仍不依赖 Docker。Redis 与控制台对应门禁随功能加入。ArchUnit 对空业务模块允许无匹配类，同时读取子模块 POM 检查声明依赖，避免空骨架被误报为业务边界已充分验证。
 
 本地执行 `./mvnw clean verify`，Windows 使用 `.\mvnw.cmd clean verify`。M0 的 HTTP 冒烟测试启动真实随机端口，不依赖公网或 Docker。另有授权回归测试携带有效 CSRF token 与模拟登录用户，确认写请求由授权规则拒绝，避免仅凭 CSRF 403 判断授权正确。CI 还使用 Python 3.12 执行 `scripts/smoke.py` 启动最终 JAR 并检查 HTTP 边界。
 | 阶段 | 内容 | 阻断条件 |

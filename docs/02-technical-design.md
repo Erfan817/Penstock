@@ -534,7 +534,15 @@ stateDiagram-v2
 - **MCP 工具 QPS**：复用同一机制，scope 为 `tool:{serverCode}:{toolName}`，窗口 1 秒。
 - **降级**：Redis 不可用时默认 fail-closed（返回 `503 DEPENDENCY_UNAVAILABLE`），保证额度与限流不被绕过；可通过配置改为 fail-open（仅告警放行），见 §13。
 
-### 7.3 两阶段预扣结算状态机
+### 7.3 持久预扣与结算状态机
+
+本节到 §7.6 的原 Redis 账务设计由 ADR-0012 替代，保留的旧状态图与伪代码仅供理解历史方案，不能作为收费实现依据。当前组件使用 PostgreSQL `billing.account`、`billing.request`、`billing.checkpoint`、`billing.credit` 和 `billing.event`，通过 R2DBC 调用数据库事务函数，不依赖 Redis 保存财务事实。开发调用入口仍未接入账务。
+
+当前状态为 `RESERVED → DISPATCHED → EVIDENCED → SETTLED`。未调用上游的 RESERVED 可 RELEASED，调用结果不确定的请求进入 UNKNOWN 并保留冻结额。过期扫描仅自动释放未 DISPATCHED 的请求、结算完整最终证据或冻结不确定请求，不删除恢复依据。DISPATCH 操作只能成功一次，重试冲突不能解释为允许再次调用上游。
+
+同租户账户锁保护余额、冻结额与追加事件的原子一致性。预扣检查 `balance_micros - held_micros`，结算仅使用不可变价格和已持久化的最终计数。累计用量最多 4096 个连续检查点，不回退、不补零、不超过已冻结的输入与输出上限。超出上限的真实用量需进入不确定处理，当前不会自动负余额扣费。每次事务要求主库、fsync、full_page_writes 和 synchronous_commit=on。完整边界、脚本位置及实测范围见数据模型 §2.0 和运维 §3.7。
+
+以下是已被替代的历史 Redis 状态图。
 
 ```mermaid
 stateDiagram-v2
