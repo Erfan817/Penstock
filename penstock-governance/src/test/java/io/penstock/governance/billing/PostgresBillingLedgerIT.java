@@ -45,7 +45,7 @@ class PostgresBillingLedgerIT {
     static void migrate() throws Exception {
         // Exercise a real V1 -> latest upgrade and retain checksummed schema history.
         assertThat(migrations("1").migrate().migrationsExecuted).isEqualTo(1);
-        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(4);
+        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(5);
         migrations(null).validate();
         assertThat(migrations(null).migrate().migrationsExecuted).isZero();
         try (var connection = jdbc(); var statement = connection.createStatement()) {
@@ -120,7 +120,7 @@ class PostgresBillingLedgerIT {
                     .isInstanceOf(java.sql.SQLException.class);
             statement.execute("RESET ROLE");
             try (var result = statement.executeQuery("SELECT count(*) FROM public.flyway_schema_history WHERE success")) {
-                result.next(); assertThat(result.getInt(1)).isEqualTo(5);
+                result.next(); assertThat(result.getInt(1)).isEqualTo(6);
             }
         }
         migrations(null).validate();
@@ -347,6 +347,146 @@ class PostgresBillingLedgerIT {
                 .option(ConnectionFactoryOptions.DATABASE, POSTGRES.getDatabaseName()).option(ConnectionFactoryOptions.USER, user)
                 .option(ConnectionFactoryOptions.PASSWORD, password).build();
         return new io.penstock.governance.identity.PostgresVirtualKeyService(ConnectionFactories.get(options), pepper);
+    }
+
+    @Test
+    void billedCompletionPersistsDispatchEvidenceAndSettlementBeforeReturning() throws Exception {
+        UUID tenant = funded(100), requestId = UUID.randomUUID();
+        byte[] pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var issued = keys("test_operator",OPERATOR_PASSWORD,pepper).issue(
+                new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant,UUID.randomUUID(),List.of("model"),
+                        List.of(io.penstock.common.chat.Protocol.OPENAI),null)).block();
+        var runtimeLedger = newLedger("test_runtime",RUNTIME_PASSWORD);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        io.penstock.common.chat.ChatCompletionAttempt attempt = incoming -> reactor.adapter.JdkFlowAdapter.publisherToFlowPublisher(
+                runtimeLedger.request(tenant,requestId).map(snapshot -> {
+                    assertThat(snapshot.state()).isEqualTo(BillingReservation.State.DISPATCHED);
+                    calls.incrementAndGet();
+                    return new io.penstock.common.chat.ChatResponse("response","test reply",io.penstock.common.chat.FinishReason.STOP,
+                            new io.penstock.common.chat.Usage(5,3));
+                }));
+        try (var service = completionService(pepper,runtimeLedger,attempt)) {
+            var response = service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()).block();
+            assertThat(response.text()).isEqualTo("test reply");
+            assertThat(runtimeLedger.request(tenant,requestId).block().state()).isEqualTo(BillingReservation.State.SETTLED);
+            assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant,92,0));
+            gatewayError(service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()),
+                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+            assertThat(calls).hasValue(1);
+        }
+        invariant(tenant);
+    }
+
+    @Test
+    void billedCompletionMissingUsageAndErrorsRetainUnknownHolds() throws Exception {
+        for (boolean missingUsage : List.of(true,false)) {
+            UUID tenant=funded(100), requestId=UUID.randomUUID();
+            byte[] pepper=new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+            var issued=keys("test_operator",OPERATOR_PASSWORD,pepper).issue(
+                    new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant,UUID.randomUUID(),List.of("model"),
+                            List.of(io.penstock.common.chat.Protocol.OPENAI),null)).block();
+            var runtimeLedger=newLedger("test_runtime",RUNTIME_PASSWORD);
+            io.penstock.common.chat.ChatCompletionAttempt attempt=incoming -> reactor.adapter.JdkFlowAdapter.publisherToFlowPublisher(
+                    missingUsage ? Mono.just(new io.penstock.common.chat.ChatResponse("id","text",io.penstock.common.chat.FinishReason.STOP,null))
+                            : Mono.error(new io.penstock.common.error.GatewayException(io.penstock.common.error.GatewayErrorCode.UPSTREAM_ERROR)));
+            try(var service=completionService(pepper,runtimeLedger,attempt)) {
+                gatewayError(service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()),
+                        missingUsage ? io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE
+                                : io.penstock.common.error.GatewayErrorCode.UPSTREAM_ERROR);
+                assertThat(runtimeLedger.request(tenant,requestId).block().state()).isEqualTo(BillingReservation.State.UNKNOWN);
+                assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant,100,30));
+            }
+            invariant(tenant);
+        }
+    }
+
+    @Test
+    void concurrentBilledReplayCannotAbortTheActiveOwnerAndCancellationFreezesItsHold() throws Exception {
+        UUID tenant=funded(100), requestId=UUID.randomUUID();
+        byte[] pepper=new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var issued=keys("test_operator",OPERATOR_PASSWORD,pepper).issue(
+                new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant,UUID.randomUUID(),List.of("model"),
+                        List.of(io.penstock.common.chat.Protocol.OPENAI),null)).block();
+        var runtimeLedger=newLedger("test_runtime",RUNTIME_PASSWORD);
+        var started=new java.util.concurrent.CountDownLatch(1);
+        var cancelled=new java.util.concurrent.CountDownLatch(1);
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        io.penstock.common.chat.ChatCompletionAttempt attempt=incoming -> reactor.adapter.JdkFlowAdapter.publisherToFlowPublisher(
+                Mono.<io.penstock.common.chat.ChatResponse>never().doOnSubscribe(ignored -> { calls.incrementAndGet(); started.countDown(); })
+                        .doOnCancel(cancelled::countDown));
+        try(var service=completionService(pepper,runtimeLedger,attempt)) {
+            var subscription=service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat())
+                    .subscribe(ignored -> {}, ignored -> {});
+            try {
+                assertThat(started.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                gatewayError(service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()),
+                        io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                assertThat(runtimeLedger.request(tenant,requestId).block().state()).isEqualTo(BillingReservation.State.DISPATCHED);
+                assertThat(calls).hasValue(1);
+            } finally { subscription.dispose(); }
+            assertThat(cancelled.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // Provider cancellation precedes usingWhen's asynchronous database cleanup.
+            // Await the committed state instead of asking ducttape to retry an AssertionError.
+            var recovered = Mono.defer(() -> runtimeLedger.request(tenant,requestId))
+                    .repeatWhen(completed -> completed.delayElements(Duration.ofMillis(25)))
+                    .filter(snapshot -> snapshot.state() == BillingReservation.State.UNKNOWN)
+                    .next().block(Duration.ofSeconds(10));
+            assertThat(recovered).isNotNull();
+            assertThat(recovered.state()).isEqualTo(BillingReservation.State.UNKNOWN);
+            assertThat(runtimeLedger.account(tenant).block().heldMicros()).isEqualTo(30);
+        }
+        invariant(tenant);
+    }
+
+    @Test
+    void dispatchRechecksRevokedKeyAndOwnedAbortCannotTouchAnotherRequest() throws Exception {
+        UUID tenant=funded(100), requestId=UUID.randomUUID(), owner=UUID.randomUUID(), actor=UUID.randomUUID();
+        byte[] pepper=new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var operator=keys("test_operator",OPERATOR_PASSWORD,pepper);
+        var issued=operator.issue(new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant,actor,List.of("model"),
+                List.of(io.penstock.common.chat.Protocol.OPENAI),null)).block();
+        try(var connection=jdbcAs("test_runtime",RUNTIME_PASSWORD); var statement=connection.createStatement()) {
+            statement.execute("SELECT billing.prepare_invocation('"+tenant+"','"+requestId+"','"+owner+"','"+issued.keyId()
+                    +"',1,'model','OPENAI','channel','v1','"+"a".repeat(64)+"',10,20,1000000,1000000,600)");
+            operator.disable(tenant,issued.keyId(),UUID.randomUUID(),actor,1).block();
+            assertThatThrownBy(() -> statement.execute("SELECT billing.dispatch_invocation('"+tenant+"','"+requestId+"','"+owner+"')"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("GATEWAY_KEY_DISABLED");
+            statement.execute("SELECT billing.abort_invocation('"+tenant+"','"+requestId+"','"+UUID.randomUUID()+"')");
+            assertThat(ledger.request(tenant,requestId).block().state()).isEqualTo(BillingReservation.State.RESERVED);
+            statement.execute("SELECT billing.abort_invocation('"+tenant+"','"+requestId+"','"+owner+"')");
+        }
+        assertThat(ledger.request(tenant,requestId).block().state()).isEqualTo(BillingReservation.State.RELEASED);
+        invariant(tenant);
+    }
+
+    @Test
+    void billedQuotaFailureDoesNotInvokeProvider() throws Exception {
+        UUID tenant=funded(1), requestId=UUID.randomUUID();
+        byte[] pepper=new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var issued=keys("test_operator",OPERATOR_PASSWORD,pepper).issue(
+                new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant,UUID.randomUUID(),List.of("model"),
+                        List.of(io.penstock.common.chat.Protocol.OPENAI),null)).block();
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        io.penstock.common.chat.ChatCompletionAttempt attempt=incoming -> { calls.incrementAndGet(); throw new AssertionError("Unexpected call"); };
+        try(var service=completionService(pepper,newLedger("test_runtime",RUNTIME_PASSWORD),attempt)) {
+            gatewayError(service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()),
+                    io.penstock.common.error.GatewayErrorCode.QUOTA_EXHAUSTED);
+            assertThat(calls).hasValue(0);
+            assertThat(ledger.request(tenant,requestId).block()).isNull();
+        }
+        invariant(tenant);
+    }
+
+    private static io.penstock.common.chat.ChatRequest billingChat() {
+        return new io.penstock.common.chat.ChatRequest("model",List.of(new io.penstock.common.chat.ChatMessage(
+                io.penstock.common.chat.ChatMessage.Role.USER,"test prompt")),false,true,20,null,null,List.of());
+    }
+
+    private static BilledCompletionService completionService(byte[] pepper,PostgresBillingLedger runtimeLedger,
+            io.penstock.common.chat.ChatCompletionAttempt attempt) {
+        var connections=connections("test_runtime",RUNTIME_PASSWORD);
+        return new BilledCompletionService(connections,keys("test_runtime",RUNTIME_PASSWORD,pepper),runtimeLedger,
+                List.of(new CompletionBillingRoute("model","channel","v1",10,20,1000000,1000000,attempt)),Duration.ofSeconds(30));
     }
 
     @Test
@@ -678,11 +818,15 @@ class PostgresBillingLedgerIT {
     }
 
     private static PostgresBillingLedger newLedger(String user, String password) {
+        return new PostgresBillingLedger(connections(user, password));
+    }
+
+    private static io.r2dbc.spi.ConnectionFactory connections(String user, String password) {
         var options = ConnectionFactoryOptions.builder().option(ConnectionFactoryOptions.DRIVER, "postgresql")
                 .option(ConnectionFactoryOptions.HOST, POSTGRES.getHost()).option(ConnectionFactoryOptions.PORT, mappedPort())
                 .option(ConnectionFactoryOptions.DATABASE, POSTGRES.getDatabaseName()).option(ConnectionFactoryOptions.USER, user)
                 .option(ConnectionFactoryOptions.PASSWORD, password).build();
-        return new PostgresBillingLedger(ConnectionFactories.get(options));
+        return ConnectionFactories.get(options);
     }
 
     private static void expire(UUID tenant) throws Exception {

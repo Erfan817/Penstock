@@ -233,7 +233,7 @@ java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar --spri
 
 ADR-0012 已将账务权威迁移至 PostgreSQL。§3.2 中 Redis 余额快照、预扣 TTL 和 Stream 财务持久化配置是旧草案，当前账务组件不读取这些配置，也不提供账务 FAIL_OPEN。
 
-当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V5，真实测试已使用 Flyway 验证 V1 升级到最新版本、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
+当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V6，真实测试已使用 Flyway 验证 V1 升级到最新版本、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
 
 V3 默认撤销 PUBLIC 的账务权限。部署时由迁移所有者执行 `deploy/billing-grants.sql`，通过 psql `-v runtime_role=... -v operator_role=...` 绑定已有角色的标识符。调用服务只能使用预扣、调用状态、检查点和结算函数，人工操作服务可开户、入账、恢复和处置 UNKNOWN，两者均不直接写表。事务入口固定 search_path 并用 SECURITY DEFINER 访问迁移所有者的表。生产账号不得拥有表、schema、超级用户、CREATEROLE 或迁移所有者成员关系。授权模板不清理既有额外权限，旧角色需另行审计。角色均为可信服务身份，最终用户租户授权和人工操作者审批仍由应用层负责。
 
@@ -259,6 +259,14 @@ ADR-0015 与 V5 迁移增加持久凭据组件，当前不自动装配、不开�
 `deploy/billing-grants.sql` 还为运行服务授予 identity.lookup_key，为人工操作服务授予创建、禁用和暂停/恢复函数，不允许两个服务直接读取摘要表或写身份表。所有表均对 PUBLIC 关闭。操作账号需由受控管理服务持有，调用前必须完成管理员、租户和操作者权限校验。
 
 创建每次订阅生成一个新 Key，只返回一次创建结果，之后无法找回明文。若创建响应丢失，当前无法通过重试获得同一明文，后续控制面需要列出前缀、禁用孤儿 Key 再新建。禁用或暂停在提交后对下一次数据库鉴权可见，不会自动终止已鉴权的在途请求。空模型/协议白名单默认拒绝。数据库不可用、超时或返回未知状态均拒绝放行，不输出 SQL 或驱动异常细节。
+
+### 3.9 内部非流式收费编排
+
+ADR-0016 的 `BilledCompletionService` 需要显式构造，不新增环境配置默认值，也不启用收费路由。调用方必须提供可信固定模型/渠道/价格版本、输入 Token 预扣上限、最大输出 Token 和无重试的单次传输。模型配置最多 128 条，输入与输出上限均不超过 1,000,000 Token。输入按配置上限预扣，可能冻结多于实际使用的额度，尚未实现通用估算。
+
+上游等待时长必须大于零且不超过 300 秒，恢复租期为等待时长向下取整秒数加 60 秒，数据库每步等待最多 5 秒。请求指纹按 UTF-8 字段总量最多 10MB，在每实例 2 线程、每线程最多 32 个排队任务的有界调度器执行，实例关闭时释放调度器。请求号由可信调用方提供，同租户同号重放拒绝，不回放响应。
+
+部署必须安装 V6 并重新执行审查后的授权模板，运行服务增加 prepare_invocation、dispatch_invocation 和 abort_invocation 的执行权限。取消或失败执行有界的所有者限定清理，清理失败保留持久依据并依赖过期恢复，不能将客户端取消或数据库语句取消理解为确认回滚。正常响应必须先持久化最终真实 usage 并结算。缺失或超限 usage 返回错误并保留 UNKNOWN 冻结额。周期恢复、告警、收费 HTTP、流式收费与速率限制仍待装配。
 
 ## 4. 优雅停机与滚动发布
 

@@ -546,6 +546,8 @@ ADR-0015 的独立实现位于 `penstock-governance`，V5 迁移建立 `identity
 
 同租户账户锁保护余额、冻结额与追加事件的原子一致性。预扣检查 `balance_micros - held_micros`，结算仅使用不可变价格和已持久化的最终计数。累计用量最多 4096 个连续检查点，不回退、不补零、不超过已冻结的输入与输出上限。超出上限的真实用量需进入不确定处理，当前不会自动负余额扣费。每次事务要求主库、fsync、full_page_writes 和 synchronous_commit=on。完整边界、脚本位置及实测范围见数据模型 §2.0 和运维 §3.7。
 
+ADR-0016 的 `BilledCompletionService` 将持久鉴权、V6 调用绑定、固定渠道 `ChatCompletionAttempt` 和结算串联为内部非流式组件。prepare 同事务保存租户、请求号、订阅所有者、Key 版本、协议、模型、渠道及价格版本，dispatch 在账户锁内重新校验凭据。相同请求号不再次调用上游，不同订阅不能清理在途所有者的请求。输入按配置 Token 上限预扣，完整 usage 必须在上限内，最终检查点与结算完成后才返回响应。上游异常、取消或缺失 usage 保留不确定冻结额，清理失败由过期恢复兜底。组件不自动装配，HTTP 和流式收费仍未开放。
+
 以下是已被替代的历史 Redis 状态图。
 
 ```mermaid

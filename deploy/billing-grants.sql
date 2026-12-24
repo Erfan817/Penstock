@@ -22,4 +22,6 @@ GRANT EXECUTE ON FUNCTION identity.lookup_key(TEXT) TO :"runtime_role";
 GRANT EXECUTE ON FUNCTION identity.issue_key(UUID, UUID, UUID, TEXT, BYTEA, TEXT[], TEXT[], TIMESTAMPTZ),
     identity.disable_key(UUID, UUID, UUID, UUID, BIGINT), identity.set_tenant_access(UUID, UUID, UUID, BOOLEAN)
     TO :"operator_role";
+GRANT EXECUTE ON FUNCTION billing.prepare_invocation(UUID, UUID, UUID, UUID, BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, BIGINT, BIGINT, INTEGER),
+    billing.dispatch_invocation(UUID, UUID, UUID), billing.abort_invocation(UUID, UUID, UUID) TO :"runtime_role";
 COMMIT;

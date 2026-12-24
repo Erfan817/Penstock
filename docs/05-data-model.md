@@ -50,6 +50,12 @@ V5 在 `identity` schema 创建 `tenant_access`、`virtual_key` 和只追加 `au
 
 管理函数原子追加 ISSUE / DISABLE / SUSPEND / RESUME 审计，包含 tenant_id、operation_id、actor_id、key_id 及禁用预期版本。身份表不向服务角色开放 SELECT 或写入，运行角色只执行 lookup_key，操作角色只执行管理函数，PUBLIC 无权限。所有特权函数固定 search_path。后续管理 API 负责操作者认证与租户授权，内部服务不替代这些检查。
 
+### 2.0.2 已实现的内部非流式调用绑定
+
+V6 新增只追加 `billing.invocation`，以 tenant_id / request_id 为复合主键并引用账务请求，保存 owner_id、key_id、key_version、logical_model、protocol、channel_id 和 pricing_version。owner_id 为每次订阅生成的 UUID，用于限制异常和取消清理范围，不作为最终用户凭证。
+
+`prepare_invocation` 在同一事务校验 Key、预扣并插入调用绑定，已有同号请求一律冲突。`dispatch_invocation` 在账户锁内复查 Key 禁用、数据库时间过期、租户与权限，成功提交后应用才调用上游。`abort_invocation` 仅清理匹配所有者，RESERVED 释放，DISPATCHED 转 UNKNOWN，EVIDENCED 按持久最终证据结算。数据库取消可能留下未知提交结果，仍需过期恢复。三个入口采用固定 search_path 的 SECURITY DEFINER，仅可信运行服务获执行权限，PUBLIC 无权限。内部组件不自动开放收费 HTTP。
+
 ### 2.1 租户、管理员与 Virtual Key
 
 ```sql
