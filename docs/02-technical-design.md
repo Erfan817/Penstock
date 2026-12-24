@@ -352,7 +352,7 @@ public record Usage(long inputTokens, long outputTokens, Long cachedInputTokens)
 | 流式 usage | 仅透传完整、非负且不回退的真实累计计数，缺失保持 unknown。Anthropic message_start 尚未知计数时省略未知 usage，最终 message_delta 补已知计数，因此不承诺该场景完全符合严格的原生 SDK schema |
 | 高级字段 | 图片、工具、思考与结构化输出尚未实现，明确返回 UNSUPPORTED_CONVERSION |
 
-当前异步传输位于 core，通过 common SPI 调用 codec。路由为启动时不可变快照与有界的顺序 Fallback，连接池默认 128、等待队列 256，最多 3 次上游尝试。首个可见文本前最多暂存 32 个元数据事件，空文本不累积。首字等待不被角色或 usage 事件延长，空闲与总时长超时独立，取消向上游传播，发出首个内容事件后不再 Fallback。SSE 字节分帧与缓冲释放使用 Spring WebFlux 的有界实现。加权路由、熔断和生产计费仍待后续增量。受控开发 HTTP 入口默认关闭，显式启用时使用独立请求头 Key，不创建租户账务。下列 SPI 示例描述后续完整模型，当前签名以 common 源码为准。
+当前异步传输位于 core，通过 common SPI 调用 codec。路由为启动时不可变快照与有界的顺序 Fallback，连接池默认 128、等待队列 256，最多 3 次上游尝试。首个可见文本前最多暂存 32 个元数据事件，空文本不累积。首字等待不被角色或 usage 事件延长，空闲与总时长超时独立，取消向上游传播，发出首个内容事件后不再 Fallback。SSE 字节分帧与缓冲释放使用 Spring WebFlux 的有界实现。固定收费传输通过 `singleAttempt(modelName, channelId)` 获取 `ChatCompletionAttempt`，拒绝流式和不匹配模型，固定一次渠道请求，关闭 Reactor Netty 自动连接重试。429、5xx、连接中断与超时均不切换渠道或重发。该能力尚未接入收费 HTTP 入口。加权路由、熔断和生产计费仍待后续增量。受控开发 HTTP 入口默认关闭，显式启用时使用独立请求头 Key，不创建租户账务。下列 SPI 示例描述后续完整模型，当前签名以 common 源码为准。
 
 ```java
 public interface ProtocolCodec {

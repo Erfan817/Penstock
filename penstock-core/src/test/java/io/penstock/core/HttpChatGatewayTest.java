@@ -282,6 +282,71 @@ class HttpChatGatewayTest {
     }
 
     @Test
+    void fixedAttemptDoesNotRetryStatusesOrVisitFallbackChannels() {
+        for (var status : List.of(HttpStatus.TOO_MANY_REQUESTS, HttpStatus.INTERNAL_SERVER_ERROR)) {
+            requests.clear();
+            try (var gateway = gateway(request -> Mono.just(response(status, "ignored")))) {
+                StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.singleAttempt("logical", "primary")
+                        .complete(request(false)))).expectError(GatewayException.class).verify();
+                assertThat(requests).hasSize(1);
+                assertThat(requests.getFirst().url().getHost()).isEqualTo("primary.invalid");
+            }
+        }
+        requests.clear();
+        try (var gateway = gateway(request -> Mono.just(response(HttpStatus.OK, "reply")))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.singleAttempt("logical", "backup")
+                    .complete(request(false)))).assertNext(value -> assertThat(value.text()).isEqualTo("reply"))
+                    .verifyComplete();
+            assertThat(requests).hasSize(1);
+            assertThat(requests.getFirst().url().getHost()).isEqualTo("backup.invalid");
+        }
+    }
+
+    @Test
+    void fixedAttemptRejectsStreamingWrongModelsAndUnknownChannelsBeforeNetwork() {
+        try (var gateway = gateway(request -> Mono.error(new AssertionError("Unexpected request")))) {
+            assertThatThrownBy(() -> gateway.singleAttempt("missing", "primary")).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> gateway.singleAttempt("logical", "missing")).isInstanceOf(IllegalArgumentException.class);
+            var attempt = gateway.singleAttempt("logical", "primary");
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(attempt.complete(request(true))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.INVALID_REQUEST)).verify();
+            var wrongModel = new ChatRequest("other", request(false).messages(), false, false, 32, null, null, List.of());
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(attempt.complete(wrongModel)))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.INVALID_REQUEST)).verify();
+            assertThat(requests).isEmpty();
+        }
+    }
+
+    @Test
+    void fixedAttemptTimeoutDoesNotStartAnotherInvocation() {
+        StepVerifier.withVirtualTime(() -> JdkFlowAdapter.flowPublisherToFlux(gateway(request -> Mono.never())
+                        .singleAttempt("logical", "primary").complete(request(false))))
+                .thenAwait(Duration.ofSeconds(3))
+                .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UPSTREAM_TIMEOUT)).verify();
+        assertThat(requests).hasSize(1);
+    }
+
+    @Test
+    void realConnectionResetNeverCausesAnAutomaticSecondPost() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = reactor.netty.http.server.HttpServer.create().host("127.0.0.1").port(0)
+                .handle((incoming, outgoing) -> incoming.receive().aggregate().then(Mono.defer(() -> {
+                    calls.incrementAndGet();
+                    outgoing.withConnection(connection -> connection.dispose());
+                    return Mono.empty();
+                }))).bindNow();
+        var model = new GatewayModel("logical", 1024, List.of(channel("primary", Protocol.OPENAI,
+                "http://127.0.0.1:" + server.port())));
+        try (var gateway = new HttpChatGateway(List.of(model), List.of(new TestCodec(Protocol.OPENAI)), OPTIONS)) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.singleAttempt("logical", "primary")
+                    .complete(request(false)))).expectError(GatewayException.class).verify(Duration.ofSeconds(10));
+            assertThat(calls).hasValue(1);
+        } finally {
+            server.disposeNow();
+        }
+    }
+
+    @Test
     void invalidAssemblyIsRejectedAndOwnedResourcesCanBeClosed() {
         var model = model();
         var codecs = List.<ProtocolCodec>of(new TestCodec(Protocol.OPENAI), new TestCodec(Protocol.ANTHROPIC));

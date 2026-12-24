@@ -55,7 +55,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
         connections = ConnectionProvider.builder("penstock-upstream")
                 .maxConnections(options.maxConnections()).pendingAcquireMaxCount(options.pendingAcquireLimit())
                 .pendingAcquireTimeout(Duration.ofSeconds(3)).build();
-        var http = HttpClient.create(connections).followRedirect(false)
+        var http = HttpClient.create(connections).disableRetry(true).followRedirect(false)
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 3000).responseTimeout(options.idleTimeout());
         jsonClient = client(http, 10 * 1024 * 1024);
         streamClient = client(http, 1024 * 1024);
@@ -85,6 +85,21 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
         }).contextWrite(context -> io.penstock.core.http.RequestMetadataFilter.withMetadata(context, request.metadata())));
     }
 
+    /** A fixed-channel attempt without application or Reactor Netty retries. */
+    public io.penstock.common.chat.ChatCompletionAttempt singleAttempt(String modelName, String channelId) {
+        var model = routes.get(modelName);
+        if (model == null) { throw new IllegalArgumentException("Unknown fixed model"); }
+        var channel = model.channels().stream().filter(value -> value.id().equals(channelId)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unknown fixed channel"));
+        return request -> JdkFlowAdapter.publisherToFlowPublisher(Mono.defer(() -> {
+            if (request.stream() || !request.model().equals(modelName)) {
+                throw new GatewayException(GatewayErrorCode.INVALID_REQUEST);
+            }
+            resolve(request);
+            return completeOnce(request, channel).timeout(options.maxDuration()).onErrorMap(this::mapFailure);
+        }).contextWrite(context -> io.penstock.core.http.RequestMetadataFilter.withMetadata(context, request.metadata())));
+    }
+
     @Override
     public Flow.Publisher<ChatEvent> stream(ChatRequest request) {
         return JdkFlowAdapter.publisherToFlowPublisher(Flux.defer(() -> {
@@ -101,6 +116,16 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
             return Mono.error(exhausted(failures));
         }
         var channel = model.channels().get(index);
+        return completeOnce(request, channel).onErrorResume(GatewayException.class, error -> {
+                    if (!retryable(error)) {
+                        return Mono.error(error);
+                    }
+                    failures.add(error.code());
+                    return completeAttempt(request, model, index + 1, failures);
+                });
+    }
+
+    private Mono<ChatResponse> completeOnce(ChatRequest request, UpstreamChannel channel) {
         var codec = codecs.get(channel.protocol());
         return Mono.defer(() -> outbound(jsonClient, channel, codec.encodeRequest(request, channel.physicalModel()), false)
                 .exchangeToMono(response -> {
@@ -110,14 +135,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
                     return response.bodyToMono(byte[].class)
                             .switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR)))
                             .map(codec::decodeResponse);
-                })).timeout(options.firstTokenTimeout()).onErrorMap(this::mapFailure)
-                .onErrorResume(GatewayException.class, error -> {
-                    if (!retryable(error)) {
-                        return Mono.error(error);
-                    }
-                    failures.add(error.code());
-                    return completeAttempt(request, model, index + 1, failures);
-                });
+                })).timeout(options.firstTokenTimeout()).onErrorMap(this::mapFailure);
     }
 
     private Flux<ChatEvent> streamAttempt(ChatRequest request, GatewayModel model, int index,

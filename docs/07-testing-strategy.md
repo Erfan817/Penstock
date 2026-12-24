@@ -36,6 +36,8 @@ CI 同时使用 `scripts/smoke_gateway.py` 启动最终 JAR 与回环模拟上�
 
 ### 2.2 路由与高可用（FR-2）
 
+固定渠道单次调用另有独立测试，验证 429 / 5xx / 超时不会 Fallback，流式或模型不匹配在网络前拒绝，真实服务器收齐请求后断开连接也只收到一次 POST。Reactor Netty 自动重试已关闭。普通开发入口的显式 Fallback 测试仍需通过。
+
 - SWRR 权重比例统计测试（偏差 ±5%）；`COST_FIRST` 与 `LATENCY_EMA` 选择结果。
 - 提交前 429/5xx/连接错误/TTFT 超时触发 Fallback；提交后错误不重试；全部候选失败全额退款。
 - 熔断状态机转换（CLOSED → OPEN → HALF_OPEN → CLOSED/OPEN）。
