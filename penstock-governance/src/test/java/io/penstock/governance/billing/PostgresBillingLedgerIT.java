@@ -477,6 +477,174 @@ class PostgresBillingLedgerIT {
         invariant(tenant);
     }
 
+    @Test
+    void committedPrepareWithoutAcknowledgementReleasesOnlyItsOwnerAndNeverCallsProvider() throws Exception {
+        UUID tenant = funded(100), requestId = UUID.randomUUID();
+        byte[] pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var issued = keys("test_operator", OPERATOR_PASSWORD, pepper).issue(
+                new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, UUID.randomUUID(), List.of("model"),
+                        List.of(io.penstock.common.chat.Protocol.OPENAI), null)).block();
+        var runtimeLedger = newLedger("test_runtime", RUNTIME_PASSWORD);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var faults = new java.util.concurrent.atomic.AtomicInteger();
+        var database = completionDatabaseWithFaults("prepare_invocation", false, faults);
+        io.penstock.common.chat.ChatCompletionAttempt attempt = incoming -> {
+            calls.incrementAndGet();
+            return reactor.adapter.JdkFlowAdapter.publisherToFlowPublisher(Mono.empty());
+        };
+        try (var service = completionService(database, pepper, runtimeLedger, attempt)) {
+            gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
+                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+            assertThat(faults).hasValue(1);
+            assertThat(runtimeLedger.request(tenant, requestId).block().state()).isEqualTo(BillingReservation.State.RELEASED);
+            assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 0));
+            gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
+                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+            assertThat(calls).hasValue(0);
+            assertThat(count(tenant, "kind='RELEASE'")).isEqualTo(1);
+        }
+        invariant(tenant);
+    }
+
+    @Test
+    void committedDispatchWithoutAcknowledgementAndFailedCleanupRecoversAsUnknown() throws Exception {
+        UUID tenant = funded(100), requestId = UUID.randomUUID();
+        byte[] pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var issued = keys("test_operator", OPERATOR_PASSWORD, pepper).issue(
+                new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, UUID.randomUUID(), List.of("model"),
+                        List.of(io.penstock.common.chat.Protocol.OPENAI), null)).block();
+        var runtimeLedger = newLedger("test_runtime", RUNTIME_PASSWORD);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var faults = new java.util.concurrent.atomic.AtomicInteger();
+        var database = completionDatabaseWithFaults("dispatch_invocation", true, faults);
+        io.penstock.common.chat.ChatCompletionAttempt attempt = incoming -> {
+            calls.incrementAndGet();
+            return reactor.adapter.JdkFlowAdapter.publisherToFlowPublisher(Mono.empty());
+        };
+        try (var service = completionService(database, pepper, runtimeLedger, attempt)) {
+            gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
+                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+            assertThat(faults).hasValue(2);
+            assertThat(runtimeLedger.request(tenant, requestId).block().state()).isEqualTo(BillingReservation.State.DISPATCHED);
+            assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 30));
+            expire(tenant);
+            newLedger("test_operator", OPERATOR_PASSWORD).recoverExpired(256).collectList().block();
+            assertThat(runtimeLedger.request(tenant, requestId).block().state()).isEqualTo(BillingReservation.State.UNKNOWN);
+            gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
+                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+            assertThat(calls).hasValue(0);
+            assertThat(count(tenant, "kind='DISPATCH'")).isEqualTo(1);
+            assertThat(count(tenant, "kind='UNKNOWN'")).isEqualTo(1);
+            assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 30));
+        }
+        invariant(tenant);
+    }
+
+    @Test
+    void committedEvidenceOrSettlementWithoutAcknowledgementRecoversWithoutDoubleCharging() throws Exception {
+        for (boolean loseSettlement : List.of(false, true)) {
+            UUID tenant = funded(100), requestId = UUID.randomUUID();
+            byte[] pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+            var issued = keys("test_operator", OPERATOR_PASSWORD, pepper).issue(
+                    new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, UUID.randomUUID(), List.of("model"),
+                            List.of(io.penstock.common.chat.Protocol.OPENAI), null)).block();
+            var runtimeLedger = newLedger("test_runtime", RUNTIME_PASSWORD);
+            var faultyLedger = org.mockito.Mockito.spy(runtimeLedger);
+            // Inject failure only after the real transaction has completed successfully.
+            if (loseSettlement) {
+                org.mockito.Mockito.doReturn(runtimeLedger.settle(tenant, requestId)
+                        .then(Mono.error(new BillingException(BillingException.Code.UNAVAILABLE))))
+                        .when(faultyLedger).settle(tenant, requestId);
+            } else {
+                org.mockito.Mockito.doReturn(runtimeLedger.checkpoint(tenant, requestId, 1, 5, 3, true)
+                        .then(Mono.error(new BillingException(BillingException.Code.UNAVAILABLE))))
+                        .when(faultyLedger).checkpoint(tenant, requestId, 1, 5, 3, true);
+            }
+            var faults = new java.util.concurrent.atomic.AtomicInteger();
+            var database = completionDatabaseWithFaults("", true, faults);
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            io.penstock.common.chat.ChatCompletionAttempt attempt = incoming -> {
+                calls.incrementAndGet();
+                return reactor.adapter.JdkFlowAdapter.publisherToFlowPublisher(Mono.just(
+                        new io.penstock.common.chat.ChatResponse("id", "test reply", io.penstock.common.chat.FinishReason.STOP,
+                                new io.penstock.common.chat.Usage(5, 3))));
+            };
+            try (var service = completionService(database, pepper, faultyLedger, attempt)) {
+                gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
+                        io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                assertThat(faults).hasValue(1);
+                assertThat(runtimeLedger.request(tenant, requestId).block().state()).isEqualTo(loseSettlement
+                        ? BillingReservation.State.SETTLED : BillingReservation.State.EVIDENCED);
+                expire(tenant);
+                var operator = newLedger("test_operator", OPERATOR_PASSWORD);
+                // Recovery, owned abort and a repeated settlement race on the same final evidence.
+                // The operator can inspect invocation ownership. Runtime intentionally cannot.
+                UUID owner;
+                try (var connection = jdbcAs("test_operator", OPERATOR_PASSWORD); var statement = connection.createStatement();
+                        var result = statement.executeQuery("SELECT owner_id FROM billing.invocation WHERE tenant_id='" + tenant + "' AND request_id='" + requestId + "'")) {
+                    assertThat(result.next()).isTrue(); owner = result.getObject(1, UUID.class);
+                }
+                var abort = org.springframework.r2dbc.core.DatabaseClient.create(connections("test_runtime", RUNTIME_PASSWORD))
+                        .sql("SELECT billing.abort_invocation(:tenant,:request,:owner)")
+                        .bind("tenant", tenant).bind("request", requestId).bind("owner", owner).fetch().one().then();
+                Mono.when(operator.recoverExpired(256).then(), abort, runtimeLedger.settle(tenant, requestId).then()).block();
+                operator.recoverExpired(256).then().block();
+                assertThat(runtimeLedger.request(tenant, requestId).block().state()).isEqualTo(BillingReservation.State.SETTLED);
+                assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 92, 0));
+                assertThat(count(tenant, "kind='SETTLE'")).isEqualTo(1);
+                assertThat(count(tenant, "kind='CHECKPOINT'")).isEqualTo(1);
+                gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
+                        io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                assertThat(calls).hasValue(1);
+            }
+            invariant(tenant);
+        }
+    }
+
+    /** Simulate lost acknowledgements above real PG transactions, not a network fault proxy. */
+    private static org.springframework.r2dbc.core.DatabaseClient completionDatabaseWithFaults(String lostFunction,
+            boolean failAbort, java.util.concurrent.atomic.AtomicInteger faults) {
+        var real = org.springframework.r2dbc.core.DatabaseClient.create(connections("test_runtime", RUNTIME_PASSWORD));
+        var database = org.mockito.Mockito.mock(org.springframework.r2dbc.core.DatabaseClient.class);
+        org.mockito.Mockito.when(database.sql(org.mockito.ArgumentMatchers.anyString())).thenAnswer(call -> {
+            String sql = call.getArgument(0);
+            var delegate = new java.util.concurrent.atomic.AtomicReference<>(real.sql(sql));
+            return org.mockito.Mockito.mock(org.springframework.r2dbc.core.DatabaseClient.GenericExecuteSpec.class, invocation -> {
+                var method = invocation.getMethod();
+                if (method.getName().equals("fetch")) {
+                    var rows = delegate.get().fetch();
+                    var result = org.mockito.Mockito.mock(org.springframework.r2dbc.core.FetchSpec.class);
+                    Mono<java.util.Map<String, Object>> outcome;
+                    if (failAbort && sql.contains("billing.abort_invocation(")) {
+                        outcome = Mono.defer(() -> {
+                            faults.incrementAndGet();
+                            return Mono.error(new IllegalStateException("test cleanup unavailable"));
+                        });
+                    } else if (!lostFunction.isEmpty() && sql.contains("billing." + lostFunction + "(")) {
+                        outcome = rows.one().then(Mono.defer(() -> {
+                            faults.incrementAndGet();
+                            return Mono.error(new IllegalStateException("test acknowledgement lost"));
+                        }));
+                    } else { outcome = rows.one(); }
+                    org.mockito.Mockito.when(result.one()).thenReturn(outcome);
+                    return result;
+                }
+                var result = method.invoke(delegate.get(), invocation.getArguments());
+                if (result instanceof org.springframework.r2dbc.core.DatabaseClient.GenericExecuteSpec updated) {
+                    delegate.set(updated); return invocation.getMock();
+                }
+                return result;
+            });
+        });
+        return database;
+    }
+
+    private static BilledCompletionService completionService(org.springframework.r2dbc.core.DatabaseClient database,
+            byte[] pepper, PostgresBillingLedger runtimeLedger, io.penstock.common.chat.ChatCompletionAttempt attempt) {
+        return new BilledCompletionService(database, keys("test_runtime", RUNTIME_PASSWORD, pepper), runtimeLedger,
+                List.of(new CompletionBillingRoute("model", "channel", "v1", 10, 20, 1000000, 1000000, attempt)), Duration.ofSeconds(30));
+    }
+
     private static io.penstock.common.chat.ChatRequest billingChat() {
         return new io.penstock.common.chat.ChatRequest("model",List.of(new io.penstock.common.chat.ChatMessage(
                 io.penstock.common.chat.ChatMessage.Role.USER,"test prompt")),false,true,20,null,null,List.of());
