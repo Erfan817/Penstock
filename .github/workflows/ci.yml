@@ -69,7 +69,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: verify real PostgreSQL transactions and crash recovery
+      - name: verify PostgreSQL recovery and Redis rate limits
         run: bash ./mvnw -B -ntp -pl penstock-governance -am -Pbilling-integration clean verify
       - name: upload billing reports
         if: always()

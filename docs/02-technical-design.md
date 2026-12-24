@@ -531,12 +531,15 @@ ADR-0015 的独立实现位于 `penstock-governance`，V5 迁移建立 `identity
 
 ### 7.2 分布式双维限流（RPM / TPM）
 
-- **数据结构**：每个 `(tenant, keyId, scope)` 一个 Redis Hash，字段为 1 秒时间桶（`epochSecond`），值为计数；窗口 60 秒，共最多 60 个字段；`PEXPIRE 120s` 自动清理。
-- **时间来源**：Lua 内使用 `redis.call('TIME')`，避免网关节点间时钟偏差。
-- **RPM**：请求通过 Auth 后计数 +1；超限返回 `429 RPM_LIMIT_EXCEEDED`，`Retry-After` 为最早桶过期剩余秒数。
-- **TPM**：在 Reserve 阶段按 `promptTokens + reservedOutputTokens` 一次性计入当前秒桶（近似预留，不做结算后回调，避免跨桶调整的不精确性）；超限返回 `429 TPM_LIMIT_EXCEEDED`。
-- **MCP 工具 QPS**：复用同一机制，scope 为 `tool:{serverCode}:{toolName}`，窗口 1 秒。
-- **降级**：Redis 不可用时默认 fail-closed（返回 `503 DEPENDENCY_UNAVAILABLE`），保证额度与限流不被绕过；可通过配置改为 fail-open（仅告警放行），见 §13。
+ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配 HTTP 或收费。下面的实际限流约束覆盖本节旧秒桶边界和可选 fail-open 草案。
+
+- 每个 `(tenantId, keyId, rpm/tpm)` 一个 Redis Hash，使用 Redis TIME 的秒字段。为避免滚动 60 秒窗口提前放行，保留 now-60 到 now 最多 61 桶，起始秒加 61 秒时过期，最多多限制约一秒。成功准入刷新 120 秒 TTL，拒绝不计数或刷新 TTL。
+- RPM 每次准入增加 1，TPM 按可信预留 Token 数增加，后续账务失败、取消或用量低于预留不退款。两个步骤独立原子执行，与 PostgreSQL 财务事务没有跨库原子保证。
+- `RateLimitDecision` 返回 allowed 与 retryAfterSeconds。拒绝时累计释放桶直到足以容纳本次请求，重试建议为 1–61 秒。单次 Token 大于限额需要缩小请求，单纯等待不会解决。
+- 每维限额与增量最多 1,000,000,000,000，零限额拒绝。损坏、未来桶或超过 61 字段的状态拒绝放行，不自动覆盖。Redis 不可用、超时和非法响应返回安全依赖错误，当前组件不提供 fail-open。
+- 连接由装配层提供并关闭，必须禁用自动重连、防止未完成命令重放，队列上限 256，断连拒绝新命令，调用超时 2 秒且不重试。下列工具限流与过滤器编排仍待实现。
+- 后续 HTTP 编排将拒绝结果分别映射为 `429 RPM_LIMIT_EXCEEDED` 或 `429 TPM_LIMIT_EXCEEDED` 并设置 Retry-After，当前组件仅返回准入结果。MCP 工具 QPS 仍为后续设计，尚不支持任意 scope 或 1 秒窗口。
+- Redis 失败时当前组件固定拒绝，返回 `503 DEPENDENCY_UNAVAILABLE`，不提供跳过限流配置。Redis 重启或数据丢失可能缩短限流窗口，账务权威仍在 PostgreSQL。
 
 ### 7.3 持久预扣与结算状态机
 

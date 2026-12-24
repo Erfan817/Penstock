@@ -268,6 +268,14 @@ ADR-0016 的 `BilledCompletionService` 需要显式构造，不新增环境配�
 
 部署必须安装 V6 并重新执行审查后的授权模板，运行服务增加 prepare_invocation、dispatch_invocation 和 abort_invocation 的执行权限。取消或失败执行有界的所有者限定清理，清理失败保留持久依据并依赖过期恢复，不能将客户端取消或数据库语句取消理解为确认回滚。正常响应必须先持久化最终真实 usage 并结算。缺失或超限 usage 返回错误并保留 UNKNOWN 冻结额。周期恢复、告警、收费 HTTP、流式收费与速率限制仍待装配。
 
+### 3.10 独立 Redis RPM / TPM 组件
+
+ADR-0017 的 `RedisRateLimiter` 不自动装配，不读取 Redis 环境变量，不改变开发网关。构造时由调用方提供 Lettuce 连接并负责关闭，连接要求 `requestQueueSize` 为 1–256、`disconnectedBehavior=REJECT_COMMANDS`、`autoReconnect=false`，防止断连缓存和在途命令重放。断连后必须由装配层建立并替换连接，当前组件不自行重连。连接建立、TLS、外部凭据和 Redis ACL 由后续装配管理。
+
+每次调用固定 2 秒超时，无自动重试，超时或取消不保证服务器回滚计数。调用方只能使用已认证的 UUID tenantId / keyId，限额由可信策略提供，范围 0–1,000,000,000,000，零限额拒绝，TPM 单次预留为 1–1,000,000,000,000。没有默认业务限额和 fail-open。每维最多 61 个秒桶、成功准入 TTL 为 120 秒，窗口保守覆盖 60 秒，最多多限制约一秒。拒绝返回 1–61 秒重试建议，尚未映射实际 HTTP Retry-After 头。
+
+运行 Redis 7 真实测试可使用 `./mvnw -pl penstock-governance -am -Pratelimit-integration clean verify`，既有 billing-integration 会运行全部真实存储测试。新增 Lettuce 依赖为 Apache-2.0，由 Spring Boot BOM 锁定版本。Redis 只保存临时限流状态，重启丢失计数不影响权威财务事实，但会缩短限流保护。生产部署应使用专用受限命名空间与凭据，防止任意 Hash 写入，当前未完成 Redis Cluster 或 Sentinel 故障转移验收。
+
 ## 4. 优雅停机与滚动发布
 
 ```mermaid

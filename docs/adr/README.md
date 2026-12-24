@@ -22,6 +22,7 @@
 | [0014](./0014-billing-migration-and-service-roles.md) | 账务版本迁移与服务权限分离 | Accepted，显式授权模板，未自动装配 | 2026-12-24 |
 | [0015](./0015-persistent-virtual-key-component.md) | 持久 Virtual Key 先交付独立鉴权组件 | Accepted，未接入 HTTP | 2026-12-24 |
 | [0016](./0016-nonstreaming-billed-coordination.md) | 非流式收费先交付内部单次调用编排 | Accepted，未接入 HTTP | 2026-12-24 |
+| [0017](./0017-bounded-redis-rate-limits.md) | Redis 限流使用有界秒桶与失败拒绝 | Accepted，独立组件，未接入 HTTP | 2026-12-24 |
 
 ## 模板
 

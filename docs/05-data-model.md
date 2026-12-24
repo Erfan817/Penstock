@@ -352,6 +352,12 @@ CREATE INDEX idx_admin_audit_time ON admin_audit_log(created_at DESC);
 
 本节余额、预扣、结算及账单 Stream 内容为 ADR-0012 替代的历史草案，尚未实现。Redis 不再是权威账务存储，当前只保留限流、缓存与通知方向。实际账务表和函数见 §2.0。
 
+### 3.0 已实现的限流键
+
+ADR-0017 的实际 Key 为 `pen:{tenantId}:rl:{keyId}:rpm` 与 `pen:{tenantId}:rl:{keyId}:tpm`，标识仅接受 UUID。Lua 内置于 `penstock-governance/src/main/java/io/penstock/governance/ratelimit/RateLimitScript.java`，Redis TIME 决定秒字段。每维最多 61 桶，保留 now-60 到 now，起始秒加 61 秒失效，以保守覆盖滚动 60 秒，最多多限制约一秒。成功准入刷新 120 秒 TTL，拒绝不增加计数、不刷新 TTL。增量与限额不超过 1,000,000,000,000，超过 61 字段、非法整数及未来桶拒绝，先验证再修改。
+
+RPM 与 TPM 各自原子执行，后续 PG 预扣失败不退款，不与财务事务跨库原子化。Redis 不存储财务事实，重启丢失限流状态可能缩短保护窗口。组件尚未接入身份策略存储、收费或 HTTP。下表仍含未来规划和旧财务草案，当前限流以本段和实际 Lua 为准。
+
 ### 3.1 键空间
 
 | Key 模式 | 类型 | TTL | 说明 |
@@ -368,7 +374,7 @@ CREATE INDEX idx_admin_audit_time ON admin_audit_log(created_at DESC);
 | `pen:node:{nodeId}:heartbeat` | String | 30s | 节点存活心跳（节点列表/告警） |
 
 - 多键 Lua 使用 `{tenantId}` Hash Tag 保证同槽，兼容 Redis Cluster（首期部署以 Sentinel 为主）。
-- 时间桶字段为 Redis 服务器 `TIME` 的秒级时间戳；窗口内保留 `now-59 .. now` 共 60 个桶。
+- 实际限流时间桶字段来自 Redis `TIME`，保守保留 `now-60 .. now` 最多 61 个桶，规则见 §3.0。
 
 ### 3.2 Reserve Lua（伪代码）
 
