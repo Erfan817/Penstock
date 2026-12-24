@@ -82,7 +82,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
             var model = resolve(request);
             return completeAttempt(request, model, 0, new ArrayList<>()).timeout(options.maxDuration())
                     .onErrorMap(this::mapFailure);
-        }));
+        }).contextWrite(context -> io.penstock.core.http.RequestMetadataFilter.withMetadata(context, request.metadata())));
     }
 
     @Override
@@ -92,7 +92,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
             var deadline = Mono.delay(options.maxDuration())
                     .flatMap(ignored -> Mono.error(new GatewayException(GatewayErrorCode.UPSTREAM_TIMEOUT)));
             return streamAttempt(request, model, 0, new ArrayList<>()).takeUntilOther(deadline);
-        }));
+        }).contextWrite(context -> io.penstock.core.http.RequestMetadataFilter.withMetadata(context, request.metadata())));
     }
 
     private Mono<ChatResponse> completeAttempt(ChatRequest request, GatewayModel model, int index,
@@ -143,9 +143,13 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
                         return response.bodyToFlux(SSE_TYPE);
                     })
                     .timeout(options.idleTimeout())
-                    .concatMapIterable(event -> event.data() == null ? List.<ChatEvent>of()
-                            : decoder.accept(new SseEvent(event.event() == null ? "message" : event.event(),
-                                    event.data())), 1)
+                    .materialize()
+                    .concatMapIterable(signal -> {
+                        if (signal.isOnError()) { throw reactor.core.Exceptions.propagate(signal.getThrowable()); }
+                        if (!signal.hasValue() || signal.get().data() == null) { return List.<ChatEvent>of(); }
+                        var event = signal.get();
+                        return decoder.accept(new SseEvent(event.event() == null ? "message" : event.event(), event.data()));
+                    }, 1)
                     .concatWith(Flux.defer(() -> {
                         decoder.verifyComplete();
                         return Flux.empty();
@@ -167,7 +171,11 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
                         }
                     })
                     .timeout(Mono.delay(options.firstTokenTimeout()), ignored -> Mono.never())
-                    .concatMapIterable(events -> events, 1).onErrorMap(this::mapFailure)
+                    .materialize()
+                    .concatMapIterable(signal -> {
+                        if (signal.isOnError()) { throw reactor.core.Exceptions.propagate(signal.getThrowable()); }
+                        return signal.hasValue() ? signal.get() : List.<ChatEvent>of();
+                    }, 1).onErrorMap(this::mapFailure)
                     .onErrorResume(GatewayException.class, error -> {
                         if (committed.get() || !retryable(error)) {
                             return Flux.error(error);
@@ -240,6 +248,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
 
     private static WebClient client(HttpClient http, int maxBytes) {
         return WebClient.builder().clientConnector(new ReactorClientHttpConnector(http))
+                .filter(io.penstock.core.http.RequestMetadataFilter::propagate)
                 .exchangeStrategies(ExchangeStrategies.builder()
                         .codecs(codecs -> codecs.defaultCodecs().maxInMemorySize(maxBytes)).build()).build();
     }

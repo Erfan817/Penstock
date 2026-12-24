@@ -1,3 +1,8 @@
+penstock:
+  gateway:
+    development-enabled: ${PENSTOCK_DEVELOPMENT_GATEWAY_ENABLED:false}
+    access-key: ${PENSTOCK_DEVELOPMENT_ACCESS_KEY:}
+
 spring:
   application:
     name: penstock

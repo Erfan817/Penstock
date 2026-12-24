@@ -1,0 +1,182 @@
+package io.penstock.core.http;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.Flow;
+import io.penstock.common.chat.*;
+import io.penstock.common.error.GatewayErrorCode;
+import io.penstock.common.error.GatewayException;
+import io.penstock.common.protocol.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.test.web.reactive.server.WebTestClient;
+import org.springframework.web.reactive.function.client.ClientRequest;
+import org.springframework.web.reactive.function.client.ClientResponse;
+import org.springframework.web.reactive.function.server.HandlerStrategies;
+import reactor.adapter.JdkFlowAdapter;
+import reactor.core.publisher.Flux;
+import reactor.test.StepVerifier;
+
+class ChatRoutesTest {
+    private final FakeGateway gateway = new FakeGateway();
+    private final List<ProtocolCodec> codecs = List.of(new FakeCodec(Protocol.OPENAI), new FakeCodec(Protocol.ANTHROPIC));
+    private final GatewayHttpErrors errors = new GatewayHttpErrors(codecs);
+
+    @Test
+    void modelsExposeOnlyLogicalConfiguredNames() {
+        client().get().uri("/v1/models").exchange().expectStatus().isOk()
+                .expectHeader().valueEquals("x-penstock-mode", "unbilled-development")
+                .expectBody(String.class).value(body -> assertThat(body).contains("logical-model", "list", "penstock"));
+    }
+
+    @Test
+    void nonStreamingResponsesUseRawEncodedProtocolJson() {
+        client().post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON).bodyValue("{}")
+                .exchange().expectStatus().isOk().expectHeader().contentType(MediaType.APPLICATION_JSON)
+                .expectBody(String.class).isEqualTo("{\"reply\":\"ok\"}");
+    }
+
+    @Test
+    void requestValidationAndVersionFailuresUseSafeErrors() {
+        client().post().uri("/v1/chat/completions").bodyValue("{}").exchange()
+                .expectStatus().isBadRequest().expectHeader().valueEquals("x-penstock-error-code", "INVALID_REQUEST");
+        client().post().uri("/v1/messages").contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange()
+                .expectStatus().isBadRequest().expectBody(String.class).value(body -> assertThat(body).contains("INVALID_REQUEST"));
+        client().post().uri("/v1/messages").contentType(MediaType.APPLICATION_JSON)
+                .header("anthropic-version", "2023-06-01").bodyValue("{}").exchange().expectStatus().isOk();
+        client().post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON).bodyValue("invalid")
+                .exchange().expectStatus().isBadRequest();
+    }
+
+    @Test
+    void internalFailuresNeverEchoDiagnosticContent() {
+        client().post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON).bodyValue("internal")
+                .exchange().expectStatus().is5xxServerError().expectBody(String.class)
+                .value(body -> assertThat(body).contains("INTERNAL_ERROR").doesNotContain("test-sensitive-diagnostic"));
+    }
+
+    @Test
+    void oversizedBodyFailsBeforeCodecExecution() {
+        client().post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new byte[10 * 1024 * 1024 + 1]).exchange().expectStatus().isEqualTo(413)
+                .expectHeader().valueEquals("x-penstock-error-code", "PAYLOAD_TOO_LARGE");
+    }
+
+    @Test
+    void validStreamHasSseHeadersAndExplicitCompletion() {
+        client().post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON).bodyValue("stream")
+                .exchange().expectStatus().isOk().expectHeader().contentType(MediaType.TEXT_EVENT_STREAM)
+                .expectHeader().valueEquals("X-Accel-Buffering", "no")
+                .expectHeader().valueEquals("Cache-Control", "no-cache")
+                .expectBody(String.class).value(body -> assertThat(body).contains("TextDelta", "Done"));
+    }
+
+    @Test
+    void errorBeforeFirstFrameStillReturnsJsonStatus() {
+        gateway.mode = "before";
+        client().post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON).bodyValue("stream")
+                .exchange().expectStatus().isEqualTo(503).expectHeader().contentType(MediaType.APPLICATION_JSON)
+                .expectHeader().valueEquals("x-penstock-error-code", "UPSTREAM_UNAVAILABLE")
+                .expectBody(String.class).value(body -> assertThat(body).contains("UPSTREAM_UNAVAILABLE").doesNotContain("data:"));
+    }
+
+    @Test
+    void anthropicErrorsAfterCommitUseAnErrorEventWithoutSuccessMarker() {
+        gateway.mode = "after";
+        client().post().uri("/v1/messages").contentType(MediaType.APPLICATION_JSON)
+                .header("anthropic-version", "2023-06-01").bodyValue("stream")
+                .exchange().expectStatus().isOk().expectBody(String.class)
+                .value(body -> assertThat(body).contains("TextDelta", "event: error", "UPSTREAM_ERROR").doesNotContain("Done"));
+    }
+
+    @Test
+    void identifiersAreGeneratedAndTraceInputIsValidated() {
+        for (var trace : List.of("invalid", "00-" + "0".repeat(32) + "-" + "1".repeat(16) + "-01",
+                "00-" + "1".repeat(32) + "-" + "0".repeat(16) + "-01")) {
+            client().get().uri("/v1/models").header("x-request-id", "caller-id").header("traceparent", trace)
+                    .exchange().expectStatus().isOk()
+                    .expectHeader().value("x-request-id", value -> assertThat(UUID.fromString(value).version()).isEqualTo(7))
+                    .expectHeader().value("traceparent", value -> assertThat(value).matches("00-[0-9a-f]{32}-[0-9a-f]{16}-01").isNotEqualTo(trace));
+        }
+        String valid = "00-" + "1".repeat(32) + "-" + "2".repeat(16) + "-00";
+        client().get().uri("/v1/models").header("traceparent", valid).exchange().expectStatus().isOk()
+                .expectHeader().value("traceparent", value -> assertThat(value).startsWith("00-" + "1".repeat(32))
+                        .endsWith("-00").isNotEqualTo(valid));
+    }
+
+    @Test
+    void onlyValidatedContextIdentifiersPropagateToUpstream() {
+        var metadata = new RequestMetadataFilter();
+        var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/v1/models").build());
+        var outbound = ClientRequest.create(org.springframework.http.HttpMethod.POST, java.net.URI.create("https://example.invalid")).build();
+        var work = metadata.filter(exchange, ignored -> RequestMetadataFilter.propagate(outbound, request -> {
+            assertThat(request.headers().getFirst("traceparent")).isEqualTo(exchange.getResponse().getHeaders().getFirst("traceparent"));
+            assertThat(request.headers().getFirst("x-request-id")).isEqualTo(exchange.getResponse().getHeaders().getFirst("x-request-id"));
+            return reactor.core.publisher.Mono.just(ClientResponse.create(HttpStatus.OK).build());
+        }).then());
+        StepVerifier.create(work).verifyComplete();
+        StepVerifier.create(RequestMetadataFilter.propagate(outbound, request -> {
+            assertThat(request.headers().getFirst("traceparent")).isNull();
+            return reactor.core.publisher.Mono.just(ClientResponse.create(HttpStatus.OK).build());
+        })).expectNextCount(1).verifyComplete();
+    }
+
+    @Test
+    void invalidAssemblyAndCommittedErrorResponsesFailSafely() {
+        assertThatThrownBy(() -> new ChatRoutes(gateway, codecs, errors, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ChatRoutes(gateway, codecs, errors, 1_000_001)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new GatewayHttpErrors(List.of())).isInstanceOf(IllegalArgumentException.class);
+        var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/v1/models").build());
+        StepVerifier.create(exchange.getResponse().setComplete().then(errors.write(exchange, GatewayErrorCode.INTERNAL_ERROR)))
+                .expectError(GatewayException.class).verify();
+    }
+
+    private WebTestClient client() {
+        var strategies = HandlerStrategies.builder().codecs(config -> config.defaultCodecs().maxInMemorySize(10 * 1024 * 1024)).build();
+        return WebTestClient.bindToRouterFunction(new ChatRoutes(gateway, codecs, errors, 1024).routes())
+                .handlerStrategies(strategies).webFilter(new RequestMetadataFilter()).build();
+    }
+
+    private static final class FakeGateway implements ChatGateway {
+        private String mode = "normal";
+        @Override public List<String> models() { return List.of("logical-model"); }
+        @Override public Flow.Publisher<ChatResponse> complete(ChatRequest request) {
+            return JdkFlowAdapter.publisherToFlowPublisher(Flux.just(new ChatResponse("response", "ok", FinishReason.STOP, null)));
+        }
+        @Override public Flow.Publisher<ChatEvent> stream(ChatRequest request) {
+            Flux<ChatEvent> events = Flux.just(new ChatEvent.Start("stream"), new ChatEvent.TextDelta("hello"));
+            if (mode.equals("before")) { events = Flux.error(new GatewayException(GatewayErrorCode.UPSTREAM_UNAVAILABLE)); }
+            else if (mode.equals("after")) { events = events.concatWith(Flux.error(new GatewayException(GatewayErrorCode.UPSTREAM_ERROR))); }
+            else { events = events.concatWithValues(new ChatEvent.Finish(FinishReason.STOP), new ChatEvent.Done()); }
+            return JdkFlowAdapter.publisherToFlowPublisher(events);
+        }
+    }
+
+    private record FakeCodec(Protocol protocol) implements ProtocolCodec {
+        @Override public CapabilityProfile capabilities() { return CapabilityProfile.textOnly(protocol); }
+        @Override public ChatRequest decodeRequest(byte[] payload, int maxTokens) {
+            String wire = new String(payload, StandardCharsets.UTF_8);
+            if (wire.equals("invalid")) { throw new GatewayException(GatewayErrorCode.INVALID_REQUEST); }
+            if (wire.equals("internal")) { throw new IllegalStateException("test-sensitive-diagnostic"); }
+            return new ChatRequest("logical-model", List.of(new ChatMessage(ChatMessage.Role.USER, "test")),
+                    wire.equals("stream"), true, maxTokens, null, null, List.of());
+        }
+        @Override public byte[] encodeResponse(ChatResponse response, String model) { return "{\"reply\":\"ok\"}".getBytes(StandardCharsets.UTF_8); }
+        @Override public byte[] encodeError(GatewayErrorCode code) {
+            return ("{\"error\":{\"code\":\"" + code.name() + "\"}}").getBytes(StandardCharsets.UTF_8);
+        }
+        @Override public StreamEncoder newEncoder(String model, boolean usage) {
+            return event -> List.of("data: " + event.getClass().getSimpleName() + "\n\n");
+        }
+        @Override public byte[] encodeRequest(ChatRequest request, String model) { throw new UnsupportedOperationException(); }
+        @Override public ChatResponse decodeResponse(byte[] payload) { throw new UnsupportedOperationException(); }
+        @Override public StreamDecoder newDecoder() { throw new UnsupportedOperationException(); }
+    }
+}

@@ -4,7 +4,7 @@
 
 Penstock 位于业务应用、AI Agent 与异构大模型（OpenAI / Anthropic / Gemini / DeepSeek 等）及下游 MCP Server 之间，提供协议双向流式互转、四层智能路由、TTFT 感知高可用、分布式双维限流与两阶段预扣结算、MCP 统一聚合与 Tool ACL 治理、Prompt 护栏及 `pgvector` 多租户语义缓存。
 
-> 当前处于 **MVP 开发阶段**。M0 工程基线已通过本地与远程验收，首个文本 IR / 协议 SPI 增量已通过本地验证。当前运行时仍只开放探针与指标，模型代理、鉴权计费和控制台尚未启用，以下能力表描述产品目标。
+> 当前处于 **MVP 开发阶段**。M0 已通过本地与远程验收，双协议文本编解码和有界转发已交付。默认只开放探针与指标，可显式启用未计费的开发调用入口。生产鉴权计费、完整路由治理和控制台尚未交付，以下能力表描述产品目标。
 
 ---
 
@@ -90,8 +90,8 @@ flowchart LR
 | :--- | :--- | :--- |
 | `penstock-common` | Canonical IR、SPI 接口、统一错误码、公共 DTO（零框架依赖） | 已建立模块、错误码及首个文本 IR / 协议 SPI 契约，其他能力待实现 |
 | `penstock-protocol` | OpenAI / Anthropic / Gemini 编解码与增量 SSE 状态机 | OpenAI / Anthropic 文本编解码及 SSE 已实现，其他能力待实现 |
-| `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 有界文本转发、顺序 Fallback 与超时/取消回归已实现，尚未装配 HTTP 入口 |
-| `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 模块骨架 |
+| `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 有界文本转发、顺序 Fallback、超时/取消与受控开发入口已实现，完整治理待实现 |
+| `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 已实现开发模式 Key 校验，生产 Virtual Key / 限流 / 持久账务待实现 |
 | `penstock-mcp` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | 模块骨架 |
 | `penstock-control` | 控制面 REST API、配置热更新广播、统计聚合 | 模块骨架 |
 | `penstock-bootstrap` | Spring Boot 启动入口、自动装配、可观测性暴露、E2E 测试 | 启动入口、探针、指标与安全边界测试已加入 |
@@ -119,7 +119,12 @@ curl http://127.0.0.1:9090/actuator/prometheus
 
 Windows PowerShell 使用 `.\mvnw.cmd clean verify` 和 `curl.exe`。M0 不连接数据库、Redis 或真实模型服务，无需提供业务密钥。
 
-业务监听默认为 `127.0.0.1:8080`，独立管理监听默认为 `127.0.0.1:9090`。只有健康探针和管理端口的 Prometheus 可匿名读取，其他路径统一拒绝访问。`/v1/**` 和 `/admin/api/v1/**` 尚未实现，拒绝响应也尚未提供各厂商协议错误封装。
+业务监听默认为 `127.0.0.1:8080`，独立管理监听默认为 `127.0.0.1:9090`。默认仅公开健康探针和管理端口的 Prometheus，业务调用仍被拒绝。显式开发模式支持 `/v1/models`、`/v1/chat/completions` 与 `/v1/messages`，不启用生产账务，配置与限制见 [运维手册 §3.6](./docs/06-deployment-operations.md#36-显式启用未计费开发网关)。
+
+```bash
+# 无需真实 Key，启动最终 JAR 和本地模拟上游，验证八种文本/SSE 组合后自动退出
+python -I scripts/smoke_gateway.py
+```
 
 `penstock-ui` 尚未创建，控制台属于 M1。可选依赖服务的启动方式、安全边界与工程进度见 [部署手册](./docs/06-deployment-operations.md) 和 [M0 工程说明](./docs/09-development-baseline.md)。
 

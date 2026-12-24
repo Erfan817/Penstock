@@ -164,6 +164,20 @@ class HttpChatGatewayTest {
     }
 
     @Test
+    void slowDemandDrainsVisiblePrefixBeforeTerminalError() {
+        Flux<String> frames = Flux.just(frame("start"), frame("text:hello"))
+                .concatWith(Flux.error(connectionFailure()));
+        try (var gateway = gateway(request -> Mono.just(sse(frames)))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))), 1)
+                    .expectNext(new ChatEvent.Start("stream"))
+                    .thenRequest(1).expectNext(new ChatEvent.TextDelta("hello"))
+                    .thenRequest(1).expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UPSTREAM_UNAVAILABLE))
+                    .verify();
+            assertThat(requests).hasSize(1);
+        }
+    }
+
+    @Test
     void metadataAndHeartbeatsCannotKeepFirstTokenTimerAlive() {
         StepVerifier.withVirtualTime(() -> {
             var gateway = gateway(request -> Mono.just(request.url().getHost().equals("primary.invalid")

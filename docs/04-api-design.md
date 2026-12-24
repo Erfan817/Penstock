@@ -7,7 +7,7 @@
 
 ## 1. 通用约定
 
-M0 尚未实现本文档定义的业务端点和协议响应封装。当前仅 GET `/actuator/health`、`/actuator/health/liveness`、`/actuator/health/readiness` 及独立管理监听的 `/actuator/prometheus` 可公开读取。业务路径由 Spring Security 统一拒绝，尚不携带下述请求 ID、追踪头和协议错误体。部署边界见运维手册 §3.5。
+默认关闭业务调用入口，仅 GET `/actuator/health`、`/actuator/health/liveness`、`/actuator/health/readiness` 及独立管理监听的 `/actuator/prometheus` 可公开读取。下节的开发网关必须显式启用，生产鉴权、租户账务与管理 API 尚未实现。部署边界见运维手册 §3.5。
 
 - 数据面端点协议格式尽量与对应厂商原生 API 保持兼容，便于现有 SDK 直接接入；网关特有错误码通过协议错误体中的 `code` 字段与响应头 `x-penstock-error-code` 暴露。
 - 请求/响应编码：`application/json; charset=utf-8`；流式为 `text/event-stream`。
@@ -18,6 +18,18 @@ M0 尚未实现本文档定义的业务端点和协议响应封装。当前仅 G
   - `Retry-After`：`429` 与部分 `503` 响应返回（秒）。
 - 请求体大小上限 10MB，超限返回 `413 PAYLOAD_TOO_LARGE`。
 - SSE 响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`；无数据时每 15 秒发送注释行 `: ping\n\n`。
+
+---
+
+### 1.1 当前可用的文本开发入口
+
+本节属于 MVP 文本链路增量，不表示完整 MVP 已验收。显式开发模式仅实现 GET `/v1/models`、POST `/v1/chat/completions` 和 POST `/v1/messages`。响应携带 `x-penstock-mode: unbilled-development`。访问 Key 从运行环境注入，OpenAI 入口读取 Bearer，Anthropic 入口读取 x-api-key 并要求 `anthropic-version=2023-06-01`，不接受 Cookie、Basic 或查询参数鉴权。生产 Virtual Key、租户、限流、账务与管理 API 仍待后续实现。
+
+支持文本、开头的 system 消息、非流式与 SSE、max_tokens、temperature、top_p、停止词与真实 provider usage。逻辑模型通过启动配置绑定上游，响应返回逻辑模型别名，客户端凭证不透传。图片、工具、推理字段与结构化输出被明确拒绝，能力详情见技术设计 §5。
+
+当前限制包括 Anthropic message_start 在未知 usage 时省略该字段，最终 message_delta 补已知计数，不承诺严格依赖初始 usage 的 SDK 兼容。OpenAI 流式上游必须支持 stream_options.include_usage，暂不对该字段执行自动降级重试。当前不主动生成 SSE 心跳。缺省首字 5 秒、空闲 15 秒和总时长 300 秒，错误在首帧前返回协议 JSON 状态，提交后 Anthropic 输出 error 事件，OpenAI 结束异常流，不伪造成功结束标记。
+
+开发配置和独立 JAR 验证见运维手册 §3.6。
 
 ---
 

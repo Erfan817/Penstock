@@ -40,6 +40,8 @@ jobs:
           python-version: '3.12'
       - name: run packaged application smoke checks
         run: python -I scripts/smoke.py
+      - name: run packaged development gateway smoke checks
+        run: python -I scripts/smoke_gateway.py
       - name: upload reports
         if: always()
         uses: actions/upload-artifact@v4

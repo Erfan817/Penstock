@@ -205,6 +205,30 @@ M0 允许匿名 GET 健康探针，独立管理监听还允许 GET Prometheus。
 
 ---
 
+### 3.6 显式启用未计费开发网关
+
+当前仅交付 MVP 文本链路增量，生产 Virtual Key、租户隔离、限流和持久账务尚未启用。默认 `PENSTOCK_DEVELOPMENT_GATEWAY_ENABLED=false`，业务路径仍拒绝访问。开发网关响应带 `x-penstock-mode: unbilled-development`，不能作为收费部署。
+
+先由密钥管理器或运行环境注入 `PENSTOCK_DEVELOPMENT_ACCESS_KEY`、`PENSTOCK_UPSTREAM_BASE_URL`、`PENSTOCK_UPSTREAM_MODEL` 和 `PENSTOCK_UPSTREAM_KEY`，再显式加载开发配置。访问 Key 要求 24–4096 字符，只读取专用请求头，不接受 Cookie、查询参数或 Basic。渠道 URL 仅接受不带用户信息、查询、片段或路径前缀的 HTTPS origin，HTTP 仅允许 localhost、127.0.0.1 与 ::1。不得将上游 Key 放入 URL。
+
+```bash
+java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar --spring.config.additional-location=file:deploy/development-gateway.yml
+```
+
+可选 `PENSTOCK_UPSTREAM_PROTOCOL` 为 OPENAI 或 ANTHROPIC，逻辑模型名默认为 `development-model`。此配置只在启动时加载，不提供管理 API 或热更新。仅受控开发端点关闭 CSRF，采用无会话请求头鉴权，其余路径保留原有拒绝规则。
+
+| 配置项 | 默认值 | 上限或行为 |
+| --- | --- | --- |
+| `penstock.gateway.default-max-tokens` | 1024 | 请求未指定 max_tokens 时使用，仍受逻辑模型输出上限约束 |
+| `penstock.gateway.first-token-timeout` | 5s | 角色、心跳与 usage 不延长首字等待 |
+| `penstock.gateway.idle-timeout` | 15s | 上游 SSE 事件间隔上限 |
+| `penstock.gateway.max-duration` | 300s | 包含所有 Fallback 与慢客户端等待 |
+| `penstock.gateway.max-attempts` | 3 | 最大 16 且不超过候选数 |
+| `penstock.gateway.max-connections` | 128 | 最大 1024 |
+| `penstock.gateway.pending-acquire-limit` | 256 | 最大 4096，等待队列有界 |
+
+不需要真实 Key 的打包验证使用 `python -I scripts/smoke_gateway.py`，脚本只启动回环模拟上游和最终 JAR，临时生成测试 Key，覆盖两种入口与两种上游的流式和非流式八种组合。结束后关闭自行启动的进程，不访问真实厂商，也不修改用户的环境配置。
+
 ## 4. 优雅停机与滚动发布
 
 ```mermaid
