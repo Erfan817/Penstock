@@ -301,7 +301,7 @@ stateDiagram-v2
 
 MVP 首个增量已定义 `common.chat` 中的 `ChatRequest`、`ChatMessage`、`ChatResponse`、`Usage` 与密封增量事件 `ChatEvent`，以及 `common.protocol` 的传输无关 `ProtocolCodec`、`StreamDecoder`、`StreamEncoder`、`SseEvent` 与 `CapabilityProfile`。当前契约仅覆盖文本、system/user/assistant 消息、流式、temperature、top_p、max_tokens、最多 4 个停止词与可选的上游 usage。工具、图片、结构化输出和思考字段在当前能力声明中均为不支持，协议适配器必须显式拒绝关键能力，不得静默转成文本。缺失 usage 保持 unknown，不视为零用量。
 
-公共异步边界使用 JDK `Flow.Publisher`，common 不引入 Reactor、Spring 或厂商 JSON 类型。每次上游尝试创建独立解码会话，`Done` 表示明确的协议结束标记，不能用传输断开代替。请求集合防御性复制并校验边界，包含正文的诊断字符串仅保留长度。下列更完整 IR 与响应式示例仍是后续能力设计，当前可执行契约以源码为准。
+公共异步边界使用 JDK `Flow.Publisher`，common 不引入 Reactor、Spring 或厂商 JSON 类型。`CallMetadata` 将网关生成的请求 ID 与校验后的 traceparent 显式附着于 `ChatRequest`，不依赖 Reactor Context 自动跨越 JDK Flow 桥接，也不把关联 ID 当作计费幂等键。每次上游尝试创建独立解码会话，`Done` 表示明确的协议结束标记，不能用传输断开代替。请求集合防御性复制并校验边界，包含正文的诊断字符串仅保留长度。下列更完整 IR 与响应式示例仍是后续能力设计，当前可执行契约以源码为准。
 
 ```java
 // 示意，最终以代码为准

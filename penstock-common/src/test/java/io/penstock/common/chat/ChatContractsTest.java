@@ -179,6 +179,34 @@ class ChatContractsTest {
     }
 
     @Test
+    void metadataIsExplicitAndPreservedWithoutChangingTheOriginalRequest() {
+        var metadata = new CallMetadata("01900000-0000-7000-8000-000000000001",
+                "00-" + "1".repeat(32) + "-" + "2".repeat(16) + "-01");
+        var original = request("model", List.of(MESSAGE), 32, null, null, List.of());
+        var attached = original.withMetadata(metadata);
+        assertThat(original.metadata()).isNull();
+        assertThat(attached.metadata()).isEqualTo(metadata);
+        assertThat(attached.messages()).isEqualTo(original.messages());
+        assertThat(metadata.requestId()).isEqualTo("01900000-0000-7000-8000-000000000001");
+        assertThat(metadata.traceparent()).endsWith("-01");
+        assertThatThrownBy(() -> original.withMetadata(null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void metadataRejectsInvalidIdentifiersAndHeaderInjection() {
+        String trace = "00-" + "1".repeat(32) + "-" + "2".repeat(16) + "-01";
+        String id = "01900000-0000-7000-8000-000000000001";
+        for (var invalid : List.of("caller", "01900000-0000-4000-8000-000000000001",
+                "01900000-0000-7000-0000-000000000001")) {
+            assertThatThrownBy(() -> new CallMetadata(invalid, trace)).isInstanceOf(IllegalArgumentException.class);
+        }
+        for (var invalid : List.of("bad\r\nheader", "00-" + "0".repeat(32) + "-" + "2".repeat(16) + "-01",
+                "00-" + "1".repeat(32) + "-" + "0".repeat(16) + "-01")) {
+            assertThatThrownBy(() -> new CallMetadata(id, invalid)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void gatewayExceptionsExposeOnlyStablePublicMessages() {
         var error = new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR);
         assertThat(error.code()).isEqualTo(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR);

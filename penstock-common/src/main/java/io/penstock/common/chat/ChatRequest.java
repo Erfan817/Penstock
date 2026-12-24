@@ -7,7 +7,8 @@ import org.jspecify.annotations.Nullable;
 /** Immutable, bounded subset shared by the initial text-only protocol implementations. */
 public record ChatRequest(
         String model, List<ChatMessage> messages, boolean stream, boolean includeUsage,
-        int maxTokens, @Nullable Double temperature, @Nullable Double topP, List<String> stop) {
+        int maxTokens, @Nullable Double temperature, @Nullable Double topP, List<String> stop,
+        @Nullable CallMetadata metadata) {
 
     public ChatRequest {
         Objects.requireNonNull(model, "model");
@@ -26,6 +27,16 @@ public record ChatRequest(
         if (stop.stream().anyMatch(value -> value.isEmpty() || value.length() > 256)) {
             throw new IllegalArgumentException("Invalid stop sequence");
         }
+    }
+
+    public ChatRequest(String model, List<ChatMessage> messages, boolean stream, boolean includeUsage,
+            int maxTokens, @Nullable Double temperature, @Nullable Double topP, List<String> stop) {
+        this(model, messages, stream, includeUsage, maxTokens, temperature, topP, stop, null);
+    }
+
+    public ChatRequest withMetadata(CallMetadata metadata) {
+        return new ChatRequest(model, messages, stream, includeUsage, maxTokens, temperature, topP, stop,
+                Objects.requireNonNull(metadata));
     }
 
     @Override
