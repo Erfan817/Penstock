@@ -89,8 +89,8 @@ flowchart LR
 | 模块 | 职责 | 状态 |
 | :--- | :--- | :--- |
 | `penstock-common` | Canonical IR、SPI 接口、统一错误码、公共 DTO（零框架依赖） | 已建立模块、错误码及首个文本 IR / 协议 SPI 契约，其他能力待实现 |
-| `penstock-protocol` | OpenAI / Anthropic / Gemini 编解码与增量 SSE 状态机 | 模块骨架 |
-| `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 模块骨架 |
+| `penstock-protocol` | OpenAI / Anthropic / Gemini 编解码与增量 SSE 状态机 | OpenAI / Anthropic 文本编解码及 SSE 已实现，其他能力待实现 |
+| `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 有界文本转发、顺序 Fallback 与超时/取消回归已实现，尚未装配 HTTP 入口 |
 | `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 模块骨架 |
 | `penstock-mcp` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | 模块骨架 |
 | `penstock-control` | 控制面 REST API、配置热更新广播、统计聚合 | 模块骨架 |

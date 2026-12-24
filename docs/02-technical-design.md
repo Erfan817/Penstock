@@ -342,6 +342,18 @@ public record Usage(long inputTokens, long outputTokens, Long cachedInputTokens)
 
 ### 5.2 `ProtocolCodec` SPI
 
+首个实现位于 `io.penstock.protocol.codec`，使用 Jackson 3，仅依赖 common、JSpecify 与 JSON 库。覆盖 OpenAI ↔ Anthropic 文本请求、响应和 SSE，拒绝重复 JSON key、深度超过 64、正文超过 10MB 与事件超过 1MB。当前转换限制如下。
+
+| 能力 | 当前行为 |
+| --- | --- |
+| system 文本 | 保留顺序，目标 Anthropic 时仅支持对话之前的 system 消息，中途 system 显式拒绝 |
+| temperature | OpenAI 输入允许 0–2，Anthropic 仅支持 0–1，跨协议无法保留时拒绝 |
+| stop / stop_sequences | 最多 4 条，每条最多 256 字符，结束原因 stop_sequence 与 end_turn 归一为 STOP |
+| 流式 usage | 仅透传完整、非负且不回退的真实累计计数，缺失保持 unknown。Anthropic message_start 尚未知计数时省略未知 usage，最终 message_delta 补已知计数，因此不承诺该场景完全符合严格的原生 SDK schema |
+| 高级字段 | 图片、工具、思考与结构化输出尚未实现，明确返回 UNSUPPORTED_CONVERSION |
+
+当前异步传输位于 core，通过 common SPI 调用 codec。路由为启动时不可变快照与有界的顺序 Fallback，连接池默认 128、等待队列 256，最多 3 次上游尝试。首个可见文本前最多暂存 32 个元数据事件，空文本不累积。首字等待不被角色或 usage 事件延长，空闲与总时长超时独立，取消向上游传播，发出首个内容事件后不再 Fallback。SSE 字节分帧与缓冲释放使用 Spring WebFlux 的有界实现。加权路由、熔断、计费和真实 HTTP 入口装配仍待后续增量。下列 SPI 示例描述后续完整模型，当前签名以 common 源码为准。
+
 ```java
 public interface ProtocolCodec {
     Protocol protocol();
