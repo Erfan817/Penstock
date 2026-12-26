@@ -1,6 +1,6 @@
 # Penstock 部署与运维手册
 
-> 状态：Draft · 版本：v0.2 · 更新：2026-12-22
+> 状态：Draft · 版本：v0.2 · 更新：2026-12-26
 > 本文档定义本地开发编排、生产部署拓扑、配置参考、默认值、优雅停机、SLO 与运维 Runbook。配置默认值以本文档 §3 为单一来源。
 
 ---
@@ -102,10 +102,10 @@ flowchart TB
     N3 --> OTEL
 ```
 
-- 网关节点完全无状态：配置走 Caffeine L1 + 周期对账，账单缓冲在 Redis Stream，MCP 会话在 Redis。
+- 网关节点完全无状态：配置走 Caffeine L1 + 周期对账，MCP 会话在 Redis。持久账务以 PostgreSQL 为权威，Redis 不承载账务缓冲。
 - 控制面与数据面同进程（模块化单体），控制面数据库访问使用独立线程池；多节点均可提供管理 API（无本地状态）。
 - Redis 采用 Sentinel/主从，开启 AOF；PostgreSQL 采用主从 + 每日全量备份 + WAL 归档。
-- 数据面仅强依赖 Redis（fail-closed 策略）；PostgreSQL 不可用不影响数据面服务，但控制面不可用、账单在 Stream 中积压。
+- 数据面限流设计使用 Redis（fail-closed，限流组件尚未装配）；PostgreSQL 是权威账务，不可用时收费调用必须 fail-closed（拒绝且不调用上游），不得放行后补账。当前收费入口尚未装配，未收费开发入口不受影响。
 
 ### 2.2 Kubernetes 要点（后续补充清单）
 
@@ -138,7 +138,7 @@ flowchart TB
 | `penstock.breaker.half-open-calls` | `3` | HALF_OPEN 允许探测数 |
 | `penstock.stream.keepalive-seconds` | `15` | SSE 心跳间隔 |
 
-### 3.2 治理与计费
+### 3.2 治理与计费（ADR-0012 前旧草案，见 §3.7）
 
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -227,17 +227,19 @@ java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar --spri
 | `penstock.gateway.max-connections` | 128 | 最大 1024 |
 | `penstock.gateway.pending-acquire-limit` | 256 | 最大 4096，等待队列有界 |
 
+开发入口从订阅请求体起 30 秒内必须收到完整请求体；到期取消读取并返回 `400 INVALID_REQUEST`。该期限固定，不是配置项。
+
 不需要真实 Key 的打包验证使用 `python -I scripts/smoke_gateway.py`，脚本只启动回环模拟上游和最终 JAR，临时生成测试 Key，覆盖两种入口与两种上游的流式和非流式八种组合。结束后关闭自行启动的进程，不访问真实厂商，也不修改用户的环境配置。
 
 ### 3.7 独立持久账务组件与恢复验证
 
 ADR-0012 已将账务权威迁移至 PostgreSQL。§3.2 中 Redis 余额快照、预扣 TTL 和 Stream 财务持久化配置是旧草案，当前账务组件不读取这些配置，也不提供账务 FAIL_OPEN。
 
-当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V6，真实测试已使用 Flyway 验证 V1 升级到最新版本、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
+当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V7，V7 使恢复扫描跳过其他事务占用的账户，保持账户后请求的锁序。真实测试使用 Flyway 验证历史升级、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
 
 V3 默认撤销 PUBLIC 的账务权限。部署时由迁移所有者执行 `deploy/billing-grants.sql`，通过 psql `-v runtime_role=... -v operator_role=...` 绑定已有角色的标识符。调用服务只能使用预扣、调用状态、检查点和结算函数，人工操作服务可开户、入账、恢复和处置 UNKNOWN，两者均不直接写表。事务入口固定 search_path 并用 SECURITY DEFINER 访问迁移所有者的表。生产账号不得拥有表、schema、超级用户、CREATEROLE 或迁移所有者成员关系。授权模板不清理既有额外权限，旧角色需另行审计。角色均为可信服务身份，最终用户租户授权和人工操作者审批仍由应用层负责。
 
-V4 提供内部只读 `reconcileAccount` 与 `reconcilePage`，返回单条 SQL 快照中的账户值、事件累计值、非终态预扣总额及 UNKNOWN / 过期数量。分页使用 tenant UUID 游标，每页最多 256 条，结果包含正常账户以便推进游标。单账户历史聚合成本仍随记录量增长，现有调用超时限制等待时间，尚未做大规模账本性能验证。只授予人工操作角色执行，不执行自动修复，不自动创建周期任务或告警。未来调度每轮从头扫描，处理扫描期间新增租户和分页间快照变化。
+V4 提供内部只读 `reconcileAccount` 与 `reconcilePage`，返回单条 SQL 快照中的账户值、事件累计值、非终态预扣总额及 UNKNOWN / 过期数量。分页使用 tenant UUID 游标，每页最多 256 条，结果包含正常账户以便推进游标。单账户历史聚合成本仍随记录量增长，现有调用超时限制等待时间，尚未做大规模账本性能验证。只授予人工操作角色执行，不执行自动修复，不自动创建周期任务或告警。未来调度每轮从头扫描，处理扫描期间新增租户和分页间快照变化。恢复扫描 `billing.recover` 与审计处置 `billing.resolve_unknown` 仅授予人工操作角色，当前均为内部方法，不自动装配、不开放管理 HTTP API，操作者认证、审批与证据管理仍待交付。
 
 组件调用超时默认 5 秒，构造器允许 0–30 秒内的正值。预扣恢复期限要求 1–3600 秒，检查点每请求最多 4096 个，恢复批次 1–256。期限不是删除 TTL。PG 必须为权威主库，启用 fsync、full_page_writes，每个写事务强制 synchronous_commit=on。连接池和租户权限将在收费装配时配置。
 
@@ -288,15 +290,15 @@ sequenceDiagram
     K->>K: 负载均衡摘除流量（等待传播）
     N->>N: 停止接收新请求
     N->>N: 等待在途 SSE 流完成（上限 60s）
-    N->>R: 通知 LedgerWriter 刷完当前批次
+    N->>N: 等待在途请求的持久账务提交完成
     N->>N: 关闭 EventLoop 与连接池
     N-->>K: 退出（0）
 ```
 
 - 收到 `SIGTERM` 后立即将 readiness 置为 `OUT_OF_SERVICE`；在途流允许继续完成，超过最大排空时间（默认 60s）后强制取消并触发 Reconcile。
-- `LedgerWriter` 停止拉取新消息前刷完已读取批次并 `XACK`；未确认消息由其他节点 `XAUTOCLAIM`。
+- 停机不改变已提交的 PostgreSQL 账务状态；未确认请求保留持久依据，过期后由 §3.7 的恢复扫描处理（仅人工操作角色可执行，周期调度与告警待交付）。
 - 滚动发布采用 `maxUnavailable=0`、`maxSurge=1`；数据库迁移遵循 expand-contract，应用先兼容新旧两版 schema。
-- 节点崩溃时预扣键 TTL 到期自动失效，在途请求的账单缺口有界，由对账任务记录孤儿预扣指标。
+- 节点崩溃时没有预扣键 TTL 兜底：DISPATCHED/UNKNOWN 请求的冻结额保留，不会因 Redis 或预扣 TTL 自动消失，并阻止该租户新预扣。恢复扫描只向人工操作角色授予执行权限且当前仅有内部方法，周期调度、告警与鉴权管理入口待交付；V4 只读对账不自动修复。
 
 ---
 
@@ -310,7 +312,7 @@ sequenceDiagram
 | 网关额外 TTFT 损耗 P99 | < 10ms | 持续 5 分钟 > 20ms |
 | TTFT P95（按逻辑模型） | 因模型而异，以基线为准 | 相对 7 天基线上升 > 50% |
 | 配置热更新时效 | P99 < 1s | 节点 epoch 落后 > 2 分钟 |
-| 账单落库延迟 | P99 < 10s | `penstock_ledger_write_lag_seconds` > 60s 持续 5 分钟 |
+| 持久账务写入延迟 | P99 < 10s | PostgreSQL 写入延迟 > 60s 持续 5 分钟 |
 | 渠道熔断 | — | 任一渠道进入 OPEN 持续 > 1 分钟 |
 | Redis 可用性 | 99.95% | 任一节点 `penstock_redis_errors_total` 持续增长 |
 | 上游鉴权错误 | — | `channel_auth_error` 计数 > 0 |
@@ -321,16 +323,16 @@ sequenceDiagram
 
 | 场景 | 处置步骤 |
 | :--- | :--- |
-| **Redis 不可用** | 1) 检查 Sentinel 主从切换与网络；2) 确认节点是否按 `FAIL_CLOSED` 返回 503；3) Redis 恢复后观察余额与限流窗口重建；4) 若曾开启 `FAIL_OPEN`，核对期间账单缺口。 |
-| **Redis 数据丢失** | 1) 从 AOF/副本恢复；2) 若无法恢复，使用最近 `tenant.balance_micros` 快照 + 增量账单重建余额；3) 执行对账任务并修复漂移。 |
-| **PostgreSQL 不可用** | 数据面继续服务；监控 `penstock_ledger_pending_messages` 与 Stream 长度；恢复 PG 后确认 LedgerWriter 追平、pending 清空；控制面只读/报错属预期。 |
-| **账单积压** | 检查 `penstock_ledger_write_lag_seconds` 与 PG 写入延迟；临时增加消费并发/批量；确认未接近 Stream MAXLEN。 |
+| **Redis 不可用** | 1) 检查连接与 Sentinel 主从切换；2) 确认限流组件按 fail-closed 拒绝（无 fail-open）；3) Redis 只保存临时限流状态，恢复后无需重建账务余额。限流组件尚未装配，未收费开发入口不受影响。 |
+| **Redis 数据丢失** | Redis 只保存临时限流状态，丢失计数会缩短限流保护，不影响 PostgreSQL 权威账务；从 AOF/副本恢复，不得以 Redis 重建余额。 |
+| **PostgreSQL 不可用** | PostgreSQL 是权威账务，收费调用必须 fail-closed：拒绝且不调用上游，不得放行后补账。恢复后先核对数据库与迁移/授权状态，控制面按依赖错误处理；当前收费入口尚未装配。 |
+| **账务写入延迟** | 检查 PostgreSQL 写入延迟与连接；收费调用按 fail-closed 拒绝，不放行。当前无独立账单队列、周期恢复或账务告警指标（待交付）。 |
 | **渠道大面积熔断** | 查看 `penstock_circuit_state` 与上游状态页；必要时在控制台禁用故障渠道或调整优先级；确认备用渠道健康；恢复后等待半开探测。 |
 | **渠道 401/403 告警** | 核对渠道 API Key 是否过期/被吊销；在控制台重置 Key；确认新 Key 连通性测试通过。 |
 | **配置不同步** | 查看 `/system/config-version` 与各节点 epoch；触发 `POST /system/config-sync`；若仍不一致，检查 Redis Pub/Sub 连通性并重启异常节点。 |
 | **护栏误拦截/漏拦截** | 调整词库并发布（自动重建 AC 自动机）；观察 `penstock_guardrail_blocked_total`；必要时临时禁用规则。 |
 | **语义缓存异常命中** | 在控制台按租户/模型清理缓存；检查阈值与 `context_hash`/`params_hash` 配置；关闭对应逻辑模型的缓存开关。 |
-| **孤儿预扣（节点崩溃）** | 预扣键 600s 后自动失效；对账任务统计 `orphan_reserve` 数量；无需人工退款。 |
+| **UNKNOWN 冻结（节点崩溃/过期）** | 不会因 Redis 或预扣键 600s TTL 自动失效：DISPATCHED/UNKNOWN 保留冻结额，并阻止该租户新预扣。审计处置只能走内部 `resolve_unknown`（SETTLE/WAIVE），要求操作者 UUID、稳定操作号、固定原因和证据摘要；仅人工操作角色有执行权限，管理 HTTP API、操作者认证与审批入口待交付，不得直接退款。 |
 
 ---
 
@@ -342,12 +344,12 @@ sequenceDiagram
 | 堆外内存 | 单连接缓冲 ~ 8–32KB，预留 ≥ 1GB 并监控 Netty 泄漏 |
 | EventLoop 线程 | CPU 核数（如 8 核） |
 | 上游连接池 | 按渠道配置 `maxConnections`，共享 Reactor Netty 连接池 |
-| Redis QPS | 每请求约 2–4 次 Lua 调用（RPM、Reserve、Reconcile、XADD），压测确认单实例容量 |
+| Redis QPS | 每请求约 2–4 次限流 Lua 调用（RPM、TPM），压测确认单实例容量 |
 
 ---
 
 ## 8. 备份与恢复
 
 - **PostgreSQL**：每日全量备份 + WAL 归档（PITR）；恢复演练每季度一次。
-- **Redis**：AOF everysec + 主从；余额可由 PG 快照 + 账单重建。
+- **Redis**：AOF everysec + 主从；只保存临时限流状态，不保存权威账务，丢失计数不影响 PostgreSQL 账务。
 - **配置导出**：控制面提供配置导出（JSON）能力（后续迭代），用于灾难恢复与迁移。

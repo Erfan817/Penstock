@@ -8,9 +8,11 @@ import java.util.Map;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.netty.channel.ChannelOption;
 import io.netty.handler.timeout.ReadTimeoutException;
+import io.penstock.common.chat.ChatCompletionAttempt;
 import io.penstock.common.chat.ChatEvent;
 import io.penstock.common.chat.ChatGateway;
 import io.penstock.common.chat.ChatRequest;
@@ -35,6 +37,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SynchronousSink;
 import reactor.netty.http.client.HttpClient;
+import reactor.netty.http.client.PrematureCloseException;
 import reactor.netty.resources.ConnectionProvider;
 
 /** Text transport with bounded resources, immutable routes and pre-content fallback only. */
@@ -86,18 +89,35 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
     }
 
     /** A fixed-channel attempt without application or Reactor Netty retries. */
-    public io.penstock.common.chat.ChatCompletionAttempt singleAttempt(String modelName, String channelId) {
+    public ChatCompletionAttempt singleAttempt(String modelName, String channelId) {
         var model = routes.get(modelName);
         if (model == null) { throw new IllegalArgumentException("Unknown fixed model"); }
         var channel = model.channels().stream().filter(value -> value.id().equals(channelId)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Unknown fixed channel"));
-        return request -> JdkFlowAdapter.publisherToFlowPublisher(Mono.defer(() -> {
-            if (request.stream() || !request.model().equals(modelName)) {
-                throw new GatewayException(GatewayErrorCode.INVALID_REQUEST);
+        var codec = codecs.get(channel.protocol());
+        return new ChatCompletionAttempt() {
+            /** Deterministic, no-network preflight: the complete guards plus target codec encoding. */
+            @Override
+            public void validate(ChatRequest request) {
+                checkFixedRequest(request, modelName);
+                codec.encodeRequest(request, channel.physicalModel());
             }
-            resolve(request);
-            return completeOnce(request, channel).timeout(options.maxDuration()).onErrorMap(this::mapFailure);
-        }).contextWrite(context -> io.penstock.core.http.RequestMetadataFilter.withMetadata(context, request.metadata())));
+
+            @Override
+            public Flow.Publisher<ChatResponse> complete(ChatRequest request) {
+                return JdkFlowAdapter.publisherToFlowPublisher(Mono.defer(() -> {
+                    checkFixedRequest(request, modelName);
+                    return completeOnce(request, channel).timeout(options.maxDuration()).onErrorMap(HttpChatGateway.this::mapFailure);
+                }).contextWrite(context -> io.penstock.core.http.RequestMetadataFilter.withMetadata(context, request.metadata())));
+            }
+        };
+    }
+
+    private void checkFixedRequest(ChatRequest request, String modelName) {
+        if (request.stream() || !request.model().equals(modelName)) {
+            throw new GatewayException(GatewayErrorCode.INVALID_REQUEST);
+        }
+        resolve(request);
     }
 
     @Override
@@ -116,26 +136,51 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
             return Mono.error(exhausted(failures));
         }
         var channel = model.channels().get(index);
-        return completeOnce(request, channel).onErrorResume(GatewayException.class, error -> {
-                    if (!retryable(error)) {
-                        return Mono.error(error);
-                    }
+        var codec = codecs.get(channel.protocol());
+        return Mono.defer(() -> {
+            byte[] payload;
+            try {
+                payload = codec.encodeRequest(request, channel.physicalModel());
+            } catch (GatewayException error) {
+                if (error.code() == GatewayErrorCode.UNSUPPORTED_CONVERSION) {
                     failures.add(error.code());
                     return completeAttempt(request, model, index + 1, failures);
-                });
+                }
+                return Mono.error(error);
+            }
+            return completeOnce(request, channel, payload).onErrorResume(GatewayException.class, error -> {
+                if (!retryable(error)) {
+                    return Mono.error(error);
+                }
+                failures.add(error.code());
+                return completeAttempt(request, model, index + 1, failures);
+            });
+        });
     }
 
     private Mono<ChatResponse> completeOnce(ChatRequest request, UpstreamChannel channel) {
         var codec = codecs.get(channel.protocol());
-        return Mono.defer(() -> outbound(jsonClient, channel, codec.encodeRequest(request, channel.physicalModel()), false)
-                .exchangeToMono(response -> {
-                    if (!response.statusCode().is2xxSuccessful()) {
-                        return response.releaseBody().then(Mono.error(statusError(response)));
-                    }
-                    return response.bodyToMono(byte[].class)
-                            .switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR)))
-                            .map(codec::decodeResponse);
-                })).timeout(options.firstTokenTimeout()).onErrorMap(this::mapFailure);
+        return Mono.defer(() -> completeOnce(request, channel, codec.encodeRequest(request, channel.physicalModel())));
+    }
+
+    private Mono<ChatResponse> completeOnce(ChatRequest request, UpstreamChannel channel, byte[] payload) {
+        var codec = codecs.get(channel.protocol());
+        return Mono.defer(() -> {
+            var statusFailure = new AtomicReference<GatewayException>();
+            return outbound(jsonClient, channel, payload, false)
+                    .exchangeToMono(response -> {
+                        if (!response.statusCode().is2xxSuccessful()) {
+                            var error = statusError(response);
+                            statusFailure.set(error);
+                            return response.releaseBody().then(Mono.error(error));
+                        }
+                        return response.bodyToMono(byte[].class)
+                                .switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR)))
+                                .onErrorMap(this::mapBodyReadFailure)
+                                .map(codec::decodeResponse);
+                    }).timeout(options.firstTokenTimeout())
+                    .onErrorMap(error -> statusFailure.get() != null ? statusFailure.get() : mapFailure(error));
+        });
     }
 
     private Flux<ChatEvent> streamAttempt(ChatRequest request, GatewayModel model, int index,
@@ -143,22 +188,36 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
         if (index >= Math.min(model.channels().size(), options.maxAttempts())) {
             return Flux.error(exhausted(failures));
         }
+        var channel = model.channels().get(index);
+        var codec = codecs.get(channel.protocol());
         return Flux.defer(() -> {
-            var channel = model.channels().get(index);
-            var codec = codecs.get(channel.protocol());
+            byte[] payload;
+            try {
+                payload = codec.encodeRequest(request, channel.physicalModel());
+            } catch (GatewayException error) {
+                if (error.code() == GatewayErrorCode.UNSUPPORTED_CONVERSION) {
+                    failures.add(error.code());
+                    return streamAttempt(request, model, index + 1, failures);
+                }
+                return Flux.error(error);
+            }
             var decoder = codec.newDecoder();
             var committed = new AtomicBoolean();
+            var statusFailure = new AtomicReference<GatewayException>();
             var prefix = new ArrayList<ChatEvent>();
-            var upstream = outbound(streamClient, channel, codec.encodeRequest(request, channel.physicalModel()), true)
+            var upstream = outbound(streamClient, channel, payload, true)
                     .exchangeToFlux(response -> {
                         if (!response.statusCode().is2xxSuccessful()) {
-                            return response.releaseBody().thenMany(Flux.error(statusError(response)));
+                            var error = statusError(response);
+                            statusFailure.set(error);
+                            return response.releaseBody().thenMany(Flux.error(error));
                         }
                         if (response.headers().contentType().filter(MediaType.TEXT_EVENT_STREAM::isCompatibleWith).isEmpty()) {
-                            return response.releaseBody().thenMany(Flux.error(
-                                    new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR)));
+                            var error = new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR);
+                            statusFailure.set(error);
+                            return response.releaseBody().thenMany(Flux.error(error));
                         }
-                        return response.bodyToFlux(SSE_TYPE);
+                        return response.bodyToFlux(SSE_TYPE).onErrorMap(this::mapBodyReadFailure);
                     })
                     .timeout(options.idleTimeout())
                     .materialize()
@@ -168,6 +227,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
                         var event = signal.get();
                         return decoder.accept(new SseEvent(event.event() == null ? "message" : event.event(), event.data()));
                     }, 1)
+                    .takeUntil(event -> event instanceof ChatEvent.Done)
                     .concatWith(Flux.defer(() -> {
                         decoder.verifyComplete();
                         return Flux.empty();
@@ -193,7 +253,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
                     .concatMapIterable(signal -> {
                         if (signal.isOnError()) { throw reactor.core.Exceptions.propagate(signal.getThrowable()); }
                         return signal.hasValue() ? signal.get() : List.<ChatEvent>of();
-                    }, 1).onErrorMap(this::mapFailure)
+                    }, 1).onErrorMap(error -> statusFailure.get() != null ? statusFailure.get() : mapFailure(error))
                     .onErrorResume(GatewayException.class, error -> {
                         if (committed.get() || !retryable(error)) {
                             return Flux.error(error);
@@ -235,6 +295,10 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
     }
 
     private static GatewayException exhausted(List<GatewayErrorCode> failures) {
+        if (!failures.isEmpty() && failures.stream()
+                .allMatch(code -> code == GatewayErrorCode.UNSUPPORTED_CONVERSION)) {
+            return new GatewayException(GatewayErrorCode.UNSUPPORTED_CONVERSION);
+        }
         return new GatewayException(!failures.isEmpty() && failures.stream().allMatch(
                 code -> code == GatewayErrorCode.UPSTREAM_TIMEOUT)
                 ? GatewayErrorCode.UPSTREAM_TIMEOUT : GatewayErrorCode.UPSTREAM_UNAVAILABLE);
@@ -254,14 +318,37 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
         if (error instanceof DataBufferLimitException) {
             return new GatewayException(GatewayErrorCode.PAYLOAD_TOO_LARGE);
         }
+        boolean transport = false;
         Throwable cause = error;
         for (int i = 0; i < 8 && cause != null; i++, cause = cause.getCause()) {
             if (cause instanceof TimeoutException || cause instanceof ReadTimeoutException) {
                 return new GatewayException(GatewayErrorCode.UPSTREAM_TIMEOUT);
             }
+            if (cause instanceof PrematureCloseException || cause instanceof WebClientRequestException) {
+                transport = true;
+            }
         }
-        return new GatewayException(error instanceof WebClientRequestException
-                ? GatewayErrorCode.UPSTREAM_UNAVAILABLE : GatewayErrorCode.PROTOCOL_CONVERSION_ERROR);
+        return new GatewayException(transport ? GatewayErrorCode.UPSTREAM_UNAVAILABLE
+                : GatewayErrorCode.PROTOCOL_CONVERSION_ERROR);
+    }
+
+    /**
+     * Body reads only: an IOException-family failure is an interrupted response, not a codec error.
+     * The hierarchy-name check covers IOException subclasses without a java.io class dependency.
+     */
+    private GatewayException mapBodyReadFailure(Throwable error) {
+        if (error instanceof GatewayException gateway) {
+            return gateway;
+        }
+        Throwable cause = error;
+        for (int i = 0; i < 8 && cause != null; i++, cause = cause.getCause()) {
+            for (Class<?> type = cause.getClass(); type != null; type = type.getSuperclass()) {
+                if (type.getName().equals("java.io.IOException")) {
+                    return new GatewayException(GatewayErrorCode.UPSTREAM_UNAVAILABLE);
+                }
+            }
+        }
+        return mapFailure(error);
     }
 
     private static WebClient client(HttpClient http, int maxBytes) {

@@ -76,6 +76,47 @@ class ResponseContractTest {
         assertThat(codec.decodeResponse(bytes(body)).usage()).isNull();
     }
 
+    @Test
+    void rejectsAnthropicResponseWhenCacheTokensMakeUsageIncomplete() {
+        var codec = new AnthropicCodec();
+        var root = json(codec.encodeResponse(new ChatResponse("id", "x", FinishReason.STOP, null), "m")).asObject();
+        root.set("usage", json("{\"input_tokens\":0,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":0,\"output_tokens\":10}"));
+        error(UNSUPPORTED_CONVERSION, () -> codec.decodeResponse(bytes(root)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cache_read_input_tokens", "cache_creation_input_tokens"})
+    void rejectsNonZeroAnthropicCacheTokenCounts(String field) {
+        var codec = new AnthropicCodec();
+        for (String count : new String[] {"1", "1000"}) {
+            var root = json(codec.encodeResponse(new ChatResponse("id", "x", FinishReason.STOP, null), "m")).asObject();
+            root.set("usage", json("{\"input_tokens\":0,\"output_tokens\":10,\"" + field + "\":" + count + "}"));
+            error(UNSUPPORTED_CONVERSION, () -> codec.decodeResponse(bytes(root)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cache_read_input_tokens", "cache_creation_input_tokens"})
+    void acceptsZeroNullAndAbsentAnthropicCacheTokenCounts(String field) {
+        var codec = new AnthropicCodec();
+        for (String suffix : new String[] {"", ",\"" + field + "\":null", ",\"" + field + "\":0"}) {
+            var root = json(codec.encodeResponse(new ChatResponse("id", "x", FinishReason.STOP, null), "m")).asObject();
+            root.set("usage", json("{\"input_tokens\":10,\"output_tokens\":3" + suffix + "}"));
+            assertThat(codec.decodeResponse(bytes(root)).usage()).isEqualTo(new Usage(10, 3));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cache_read_input_tokens", "cache_creation_input_tokens"})
+    void rejectsInvalidAnthropicCacheTokenCounts(String field) {
+        var codec = new AnthropicCodec();
+        for (String count : new String[] {"-1", "1.5", "\"0\"", "false", "9223372036854775808"}) {
+            var root = json(codec.encodeResponse(new ChatResponse("id", "x", FinishReason.STOP, null), "m")).asObject();
+            root.set("usage", json("{\"input_tokens\":10,\"output_tokens\":3,\"" + field + "\":" + count + "}"));
+            error(PROTOCOL_CONVERSION_ERROR, () -> codec.decodeResponse(bytes(root)));
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(GatewayErrorCode.class)
     void errorsOnlyContainStablePublicMessages(GatewayErrorCode code) {

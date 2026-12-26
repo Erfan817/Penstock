@@ -16,7 +16,7 @@
   - `traceparent`：W3C Trace Context（网关生成或透传）。
   - `x-penstock-error-code`：仅错误响应返回。
   - `Retry-After`：`429` 与部分 `503` 响应返回（秒）。
-- 请求体大小上限 10MB，超限返回 `413 PAYLOAD_TOO_LARGE`。
+- 请求体大小上限 10MB，超限返回 `413 PAYLOAD_TOO_LARGE`。请求体须在 30 秒内完整送达，否则取消读取并返回 `400 INVALID_REQUEST`。
 - SSE 响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`；无数据时每 15 秒发送注释行 `: ping\n\n`。
 
 ---

@@ -4,19 +4,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicBoolean;
 import io.penstock.common.chat.*;
 import io.penstock.common.error.GatewayErrorCode;
 import io.penstock.common.error.GatewayException;
 import io.penstock.common.protocol.*;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.ClientRequest;
 import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.server.HandlerStrategies;
@@ -67,6 +72,34 @@ class ChatRoutesTest {
         client().post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new byte[10 * 1024 * 1024 + 1]).exchange().expectStatus().isEqualTo(413)
                 .expectHeader().valueEquals("x-penstock-error-code", "PAYLOAD_TOO_LARGE");
+    }
+
+    @Test
+    void incompleteRequestBodyTimesOutCancelsReadAndUsesStableGatewayError() {
+        var cancelled = new AtomicBoolean();
+        Flux<DataBuffer> body = Flux.concat(
+                        Flux.just(DefaultDataBufferFactory.sharedInstance.wrap("{\"partial\":".getBytes(StandardCharsets.UTF_8))),
+                        Flux.<DataBuffer>never())
+                .doOnCancel(() -> cancelled.set(true));
+
+        client(Duration.ofMillis(100)).post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON)
+                .body(BodyInserters.fromDataBuffers(body)).exchange()
+                .expectStatus().isBadRequest()
+                .expectHeader().valueEquals("x-penstock-error-code", "INVALID_REQUEST")
+                .expectBody(String.class).value(value -> assertThat(value).contains("INVALID_REQUEST")
+                        .doesNotContain("TimeoutException"));
+        assertThat(cancelled).isTrue();
+        assertThat(gateway.invocations).isZero();
+    }
+
+    @Test
+    void completeRequestBodyWithinDeadlineIsAccepted() {
+        Flux<DataBuffer> body = Flux.<DataBuffer>just(DefaultDataBufferFactory.sharedInstance.wrap("{".getBytes(StandardCharsets.UTF_8)),
+                        DefaultDataBufferFactory.sharedInstance.wrap("}".getBytes(StandardCharsets.UTF_8)))
+                .delayElements(Duration.ofMillis(20));
+        client(Duration.ofSeconds(1)).post().uri("/v1/chat/completions")
+                .contentType(MediaType.APPLICATION_JSON).body(BodyInserters.fromDataBuffers(body))
+                .exchange().expectStatus().isOk().expectBody(String.class).isEqualTo("{\"reply\":\"ok\"}");
     }
 
     @Test
@@ -132,6 +165,10 @@ class ChatRoutesTest {
     void invalidAssemblyAndCommittedErrorResponsesFailSafely() {
         assertThatThrownBy(() -> new ChatRoutes(gateway, codecs, errors, 0)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ChatRoutes(gateway, codecs, errors, 1_000_001)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ChatRoutes(gateway, codecs, errors, 1024, Duration.ZERO))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ChatRoutes(gateway, codecs, errors, 1024, Duration.ofSeconds(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new GatewayHttpErrors(List.of())).isInstanceOf(IllegalArgumentException.class);
         var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/v1/models").build());
         StepVerifier.create(exchange.getResponse().setComplete().then(errors.write(exchange, GatewayErrorCode.INTERNAL_ERROR)))
@@ -139,18 +176,25 @@ class ChatRoutesTest {
     }
 
     private WebTestClient client() {
+        return client(Duration.ofSeconds(30));
+    }
+
+    private WebTestClient client(Duration requestBodyTimeout) {
         var strategies = HandlerStrategies.builder().codecs(config -> config.defaultCodecs().maxInMemorySize(10 * 1024 * 1024)).build();
-        return WebTestClient.bindToRouterFunction(new ChatRoutes(gateway, codecs, errors, 1024).routes())
+        return WebTestClient.bindToRouterFunction(new ChatRoutes(gateway, codecs, errors, 1024, requestBodyTimeout).routes())
                 .handlerStrategies(strategies).webFilter(new RequestMetadataFilter()).build();
     }
 
     private static final class FakeGateway implements ChatGateway {
         private String mode = "normal";
+        private int invocations;
         @Override public List<String> models() { return List.of("logical-model"); }
         @Override public Flow.Publisher<ChatResponse> complete(ChatRequest request) {
+            invocations++;
             return JdkFlowAdapter.publisherToFlowPublisher(Flux.just(new ChatResponse("response", "ok", FinishReason.STOP, null)));
         }
         @Override public Flow.Publisher<ChatEvent> stream(ChatRequest request) {
+            invocations++;
             Flux<ChatEvent> events = Flux.just(new ChatEvent.Start("stream"), new ChatEvent.TextDelta("hello"));
             if (mode.equals("before")) { events = Flux.error(new GatewayException(GatewayErrorCode.UPSTREAM_UNAVAILABLE)); }
             else if (mode.equals("after")) { events = events.concatWith(Flux.error(new GatewayException(GatewayErrorCode.UPSTREAM_ERROR))); }

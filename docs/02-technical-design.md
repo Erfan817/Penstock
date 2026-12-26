@@ -1,7 +1,9 @@
 # Penstock 技术方案设计文档（Technical Design）
 
-> 状态：Draft · 版本：v0.2 · 更新：2026-12-22
+> 状态：Draft · 版本：v0.2 · 更新：2026-12-26
 > 适用读者：后端 / 架构 / SRE / 测试。需求编号见 `01-functional-requirements.md`，默认配置值见 `06-deployment-operations.md` §3。
+>
+> 时效说明：本文早期草案中的 Redis 余额、预扣键 TTL 自动失效与 Redis Stream 账单缓冲等账务设计均已被 Accepted 的 [ADR-0012](./adr/0012-postgresql-durable-billing.md) 取代，仅作历史记录，不是当前架构。当前 PostgreSQL 权威账务的已实现边界见 §7.3 与 `10-mvp-progress.md`，收费入口尚未装配。
 
 ---
 
@@ -86,7 +88,7 @@ flowchart TB
             CTRL["penstock-control<br/>/admin/api/v1/** · 配置热更新 · 统计聚合"]
         end
         COMMON["penstock-common<br/>Canonical IR · SPI · 错误码 · DTO"]
-        WRITER["LedgerWriter<br/>Redis Stream → PostgreSQL 批量写入"]
+        WRITER["旧 Redis 账务设计（ADR-0012 已取代）<br/>LedgerWriter<br/>Redis Stream → PostgreSQL 批量写入"]
     end
 
     UI["penstock-ui<br/>Vue 3 管理控制台"] --> CTRL
@@ -174,6 +176,8 @@ flowchart TB
 | 9 | `ResponseEncodeFilter` | 将上游响应/流经 `CodecSession` 转为 IR 再编码为入口协议；首个内容分片写出即越过提交点 | — |
 | 10 | `ReconcileFilter` | 在 `doFinally` 中挂接一次性结算：正常结束 / 上游错误 / 客户端断开统一触发 | — |
 
+> 表中 `QuotaReserveFilter` 的 Redis 预扣键描述及本节的 Redis 账务步骤属于 ADR-0012 前的旧设计，已废止；当前 PostgreSQL 权威账务见 §7.3。
+
 其他端点：
 
 - **`/v1/embeddings`**：跳过 Guardrail 输出还原与语义缓存；TTFT 语义等价于总耗时；提交点 = 向客户端写出首个响应字节。
@@ -181,6 +185,8 @@ flowchart TB
 - **MCP `/mcp/{workspace}`**：见 §9。
 
 ### 3.2 流式请求时序（含首字前 Fallback）
+
+> 本图与 §3.3 中的 Redis Lua Reserve/Reconcile 与 Ledger Stream 步骤是 ADR-0012 前的旧 Redis 账务设计，已被取代，不是当前架构。
 
 ```mermaid
 sequenceDiagram
@@ -259,7 +265,7 @@ stateDiagram-v2
     SHORT_CIRCUITED --> [*]
 ```
 
-> `SETTLED` 表示已执行 Reconcile Lua 并生成账单事件；`REFUNDED` 表示全额退还预扣并生成失败账单事件（`cost=0`）。
+> 上图为已被 ADR-0012 取代的旧 Redis 账务状态机，非当前实现。旧释义：`SETTLED` 表示已执行 Reconcile Lua 并生成账单事件；`REFUNDED` 表示全额退还预扣并生成失败账单事件（`cost=0`）。
 
 ### 3.5 提交点（Commit Point）与重试边界
 
@@ -283,7 +289,7 @@ stateDiagram-v2
 | `penstock-tokenizer`（有界并行调度器，线程数 = CPU 核数） | JTokkit 计数与估算（CPU 密集） | 通过 `subscribeOn` 切入；有界队列满时拒绝并降级为字符估算（`chars/4`），记录指标 |
 | `penstock-control-db`（虚拟线程执行器，固定并发上限） | 控制面阻塞 JDBC（jOOQ/MyBatis）与配置加载 | 与 EventLoop 完全隔离；通过 `Mono.fromCallable(...).subscribeOn(...)` 桥接 |
 | `penstock-embedding`（WebClient，共享 EventLoop） | 语义缓存 embedding 调用 | 超时 800ms，失败 fail-open 跳过缓存 |
-| `LedgerWriter`（独立消费线程） | Redis Stream `XREADGROUP` → PostgreSQL 批量写入 | 批量 500 条或 200ms；失败重试 + `XAUTOCLAIM` 认领 |
+| 旧 Redis 账务设计（ADR-0012 已取代）：`LedgerWriter`（独立消费线程） | Redis Stream `XREADGROUP` → PostgreSQL 批量写入 | 批量 500 条或 200ms；失败重试 + `XAUTOCLAIM` 认领 |
 
 **背压**：上游 `Flux<DataBuffer>` → 解析 → IR 分片 → 编码 → 客户端，全链路使用 Reactor 请求信号传播；客户端变慢时自然反压到上游连接，不引入无界缓冲。唯一的有界队列是账单/审计事件缓冲（见 §7.6）。
 
@@ -507,6 +513,8 @@ stateDiagram-v2
 
 ### 6.5 Fallback 与重试预算
 
+> 本节的“同一预扣键”、按最高单价预扣及 Reconcile 退款描述沿用 ADR-0012 前的旧 Redis 预扣模型，已废止；当前 PostgreSQL 权威账务见 §7.3。
+
 - 最大尝试次数默认 3（可配置，不超过候选渠道数）；每次尝试使用**同一 `requestId` 与同一预扣键**，不重复预扣。
 - 每次尝试重新编码请求（支持跨协议：如入口 Anthropic、渠道 A OpenAI 失败后切到渠道 B Gemini）。
 - 预扣金额按候选集合中的**最高单价**计算（保守预扣），结算时按**实际渠道**单价计算，多退少补。
@@ -543,26 +551,28 @@ ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配
 
 ### 7.3 持久预扣与结算状态机
 
-本节到 §7.6 的原 Redis 账务设计由 ADR-0012 替代，保留的旧状态图与伪代码仅供理解历史方案，不能作为收费实现依据。当前组件使用 PostgreSQL `billing.account`、`billing.request`、`billing.checkpoint`、`billing.credit` 和 `billing.event`，通过 R2DBC 调用数据库事务函数，不依赖 Redis 保存财务事实。开发调用入口仍未接入账务。
+本节到 §7.6 的原 Redis 账务设计已被 Accepted 的 ADR-0012 取代，以下旧状态图、Reserve/Reconcile 伪代码及旧指标仅供理解历史方案，已废止，不能作为收费实现依据。当前组件使用 PostgreSQL `billing.account`、`billing.request`、`billing.checkpoint`、`billing.credit` 和 `billing.event`，通过 R2DBC 调用数据库事务函数，不依赖 Redis 保存财务事实。开发调用入口仍未接入账务。
 
-当前状态为 `RESERVED → DISPATCHED → EVIDENCED → SETTLED`。未调用上游的 RESERVED 可 RELEASED，调用结果不确定的请求进入 UNKNOWN 并保留冻结额。过期扫描仅自动释放未 DISPATCHED 的请求、结算完整最终证据或冻结不确定请求，不删除恢复依据。DISPATCH 操作只能成功一次，重试冲突不能解释为允许再次调用上游。
+当前状态为 `RESERVED → DISPATCHED → EVIDENCED → SETTLED`。未调用上游的 RESERVED 可 RELEASED，调用结果不确定的请求进入 UNKNOWN 并保留冻结额。内部恢复扫描（`billing.recover`，仅人工操作角色可执行，当前未自动装配，周期调度与告警待交付）只释放未 DISPATCHED 的请求、结算完整最终证据或冻结不确定请求，不删除恢复依据。DISPATCH 操作只能成功一次，重试冲突不能解释为允许再次调用上游。
 
 同租户账户锁保护余额、冻结额与追加事件的原子一致性。预扣检查 `balance_micros - held_micros`，结算仅使用不可变价格和已持久化的最终计数。累计用量最多 4096 个连续检查点，不回退、不补零、不超过已冻结的输入与输出上限。超出上限的真实用量需进入不确定处理，当前不会自动负余额扣费。每次事务要求主库、fsync、full_page_writes 和 synchronous_commit=on。完整边界、脚本位置及实测范围见数据模型 §2.0 和运维 §3.7。
 
-ADR-0016 的 `BilledCompletionService` 将持久鉴权、V6 调用绑定、固定渠道 `ChatCompletionAttempt` 和结算串联为内部非流式组件。prepare 同事务保存租户、请求号、订阅所有者、Key 版本、协议、模型、渠道及价格版本，dispatch 在账户锁内重新校验凭据。相同请求号不再次调用上游，不同订阅不能清理在途所有者的请求。输入按配置 Token 上限预扣，完整 usage 必须在上限内，最终检查点与结算完成后才返回响应。上游异常、取消或缺失 usage 保留不确定冻结额，清理失败由过期恢复兜底。组件不自动装配，HTTP 和流式收费仍未开放。
+ADR-0016 的 `BilledCompletionService` 将持久鉴权、V6 调用绑定、固定渠道 `ChatCompletionAttempt` 和结算串联为内部非流式组件。prepare 同事务保存租户、请求号、订阅所有者、Key 版本、协议、模型、渠道及价格版本，dispatch 在账户锁内重新校验凭据。相同请求号不再次调用上游，不同订阅不能清理在途所有者的请求。输入按配置 Token 上限预扣，完整 usage 必须在上限内，最终检查点与结算完成后才返回响应。上游异常、取消或缺失 usage 保留不确定冻结额，清理失败由过期恢复兜底（内部恢复方法，未自动装配周期调度）。组件不自动装配，HTTP 和流式收费仍未开放。
 
-以下是已被替代的历史 Redis 状态图。
+以下是已被 ADR-0012 取代的旧 Redis 状态图，仅作历史记录，不是当前架构。
 
 ```mermaid
 stateDiagram-v2
     [*] --> RESERVED: Lua Reserve 成功（扣减余额，写预扣键，TTL 600s）
     RESERVED --> SETTLED: Lua Reconcile（正常/断流/错误，按实际用量多退少补）
     RESERVED --> REFUNDED: Lua Reconcile（未产生上游用量，全额退还）
-    RESERVED --> EXPIRED_REFUNDED: 预扣键 TTL 到期自动失效（节点崩溃兜底）
+    RESERVED --> EXPIRED_REFUNDED: 已废止旧设计（ADR-0012 已取代）：预扣键 TTL 到期自动失效（节点崩溃兜底，非当前语义）
     SETTLED --> [*]
     REFUNDED --> [*]
     EXPIRED_REFUNDED --> [*]
 ```
+
+> 旧图中的 `EXPIRED_REFUNDED` 与“预扣键 TTL 到期自动失效”已被 ADR-0012 明确否定：预扣没有自动删除 TTL，DISPATCHED/UNKNOWN 保留冻结额并阻止该租户新预扣，不会自动退款；不得把该图当作当前故障模型。
 
 **Reserve（单 Lua 脚本，原子执行）**：
 
@@ -580,7 +590,7 @@ stateDiagram-v2
 4. `DEL reserve:{requestId}`，返回 `SETTLED` 与 `delta`、新余额。
 5. 由调用方随后 `XADD pen:ledger:stream` 写入账单事件（含 `reserved_micros`、`cost_micros`、`prompt_tokens`、`completion_tokens`、`ttft_ms`、`total_ms`、`status`、`fallback_count`、`cache_hit`、`error_code` 等）。
 
-**不变式**：`maxRequestDuration (300s) < reserveTtl (600s)`，确保正常请求在预扣键过期前完成结算；节点崩溃时未结算的预扣在 TTL 后自动失效（相当于全额退款），由对账任务识别并记录孤儿预扣指标。
+**旧 Redis 设计不变式（已被 ADR-0012 取代，非当前语义）**：`maxRequestDuration (300s) < reserveTtl (600s)`，确保正常请求在预扣键过期前完成结算；节点崩溃时未结算的预扣在 TTL 后自动失效（相当于全额退款），由对账任务识别并记录孤儿预扣指标。
 
 **Token 计数策略**：
 
@@ -589,6 +599,8 @@ stateDiagram-v2
 - 估算偏差只影响兜底场景，不影响上游提供 usage 的请求。
 
 ### 7.4 计费精度与边界
+
+> §7.4–§7.6 的 Redis 计费、键空间及 LedgerWriter/对账描述均为 ADR-0012 前的旧 Redis 设计，已废止，不得当作当前架构。
 
 | 规则 | 说明 |
 | :--- | :--- |
@@ -608,7 +620,7 @@ stateDiagram-v2
 
 | Key 模式 | 类型 | TTL | 用途 |
 | :--- | :--- | :--- | :--- |
-| `pen:{{{tenantId}}}:balance` | String（int64） | 无 | 租户热余额（权威值） |
+| `pen:{{{tenantId}}}:balance` | String（int64） | 无 | 旧 Redis 设计的租户热余额（ADR-0012 后非权威） |
 | `pen:{{{tenantId}}}:rl:{keyId}:rpm` | Hash（秒桶→计数） | 120s | RPM 滑动窗口 |
 | `pen:{{{tenantId}}}:rl:{keyId}:tpm` | Hash（秒桶→Token 数） | 120s | TPM 滑动窗口 |
 | `pen:{{{tenantId}}}:reserve:{requestId}` | Hash | 600s | 单请求预扣记录 |
@@ -624,7 +636,7 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-    subgraph Hot["热路径（Redis 权威）"]
+    subgraph Hot["旧 Redis 设计：热路径（Redis 权威，ADR-0012 已取代）"]
         B["balance"] --> R1["Lua Reserve"]
         R1 --> R2["Lua Reconcile"]
         R2 --> ST["pen:ledger:stream"]
@@ -637,14 +649,14 @@ flowchart LR
     RECON -->|"漂移告警 / 修复"| ALERT["指标 + 告警"]
 ```
 
-- **余额权威源**：Redis（AOF `everysec` + 副本）。PostgreSQL `tenant.balance_micros` 只是周期快照（每 30s 由控制面/后台任务从 Redis 批量回写，用于报表与恢复基准）。
-- **账单事件持久化边界（当前方案的已知风险）**：Reconcile Lua 与后续 `XADD pen:ledger:stream` 是两个 Redis 操作，不能宣称端到端“不丢账”。若 Reconcile 已成功而 XADD 失败，进程内有界重试只能覆盖短暂故障；进程崩溃仍可能丢失账单事件。该窗口及允许的 RPO 必须在 MVP 前通过 ADR 明确。候选方向包括将结算状态与 outbox 事件在同一 Lua 原子写入，或采用可恢复的预扣/结算流水扫描，方案需验证 Redis Cluster 同槽、Stream 裁剪和恢复语义。
-- **写入器**：`LedgerWriter` 以消费者组 `penstock-writer` 运行在每个节点；`XREADGROUP COUNT 500 BLOCK 200ms` → 批量插入 `usage_ledger` → `XACK`；崩溃节点遗留的 pending 消息通过 `XAUTOCLAIM`（空闲 > 60s）被其他节点认领，实现至少一次投递；落库要求按稳定业务事件 ID 幂等。当前分区表主键 `(id, created_at)` 与全局 `request_id` 唯一性需要一并设计，不能仅依赖跨分区 `UNIQUE(request_id)`。
+- **已废止旧设计的余额权威源**：Redis（AOF `everysec` + 副本）。PostgreSQL `tenant.balance_micros` 只是周期快照（每 30s 由控制面/后台任务从 Redis 批量回写，用于报表与恢复基准）。ADR-0012 已将该权威改为 PostgreSQL。
+- **已废止旧设计的账单事件持久化边界（旧 Redis 方案的已知风险）**：Reconcile Lua 与后续 `XADD pen:ledger:stream` 是两个 Redis 操作，不能宣称端到端“不丢账”。若 Reconcile 已成功而 XADD 失败，进程内有界重试只能覆盖短暂故障；进程崩溃仍可能丢失账单事件。该窗口及允许的 RPO 必须在 MVP 前通过 ADR 明确。候选方向包括将结算状态与 outbox 事件在同一 Lua 原子写入，或采用可恢复的预扣/结算流水扫描，方案需验证 Redis Cluster 同槽、Stream 裁剪和恢复语义。
+- **已废止旧设计的写入器**：`LedgerWriter` 以消费者组 `penstock-writer` 运行在每个节点；`XREADGROUP COUNT 500 BLOCK 200ms` → 批量插入 `usage_ledger` → `XACK`；崩溃节点遗留的 pending 消息通过 `XAUTOCLAIM`（空闲 > 60s）被其他节点认领，实现至少一次投递；落库要求按稳定业务事件 ID 幂等。当前分区表主键 `(id, created_at)` 与全局 `request_id` 唯一性需要一并设计，不能仅依赖跨分区 `UNIQUE(request_id)`。
 
-> MVP 账务故障模型应分别记录余额状态、预扣状态、结算状态、账单事件状态与 PostgreSQL 落库状态。Redis 故障期间默认不接受无法保证计量的新请求，直到恢复或明确进入人工处置流程。
-- **对账**：每日/手动任务按租户计算 `Σ(quota_topup.amount_micros) − Σ(usage_ledger.cost_micros)` 与 Redis 余额对比，漂移超过阈值告警；用于发现 Lua/写入异常。
+> 已废止的旧 Redis 账务故障模型：MVP 账务故障模型应分别记录余额状态、预扣状态、结算状态、账单事件状态与 PostgreSQL 落库状态。Redis 故障期间默认不接受无法保证计量的新请求，直到恢复或明确进入人工处置流程。
+- **已废止旧设计的对账**：每日/手动任务按租户计算 `Σ(quota_topup.amount_micros) − Σ(usage_ledger.cost_micros)` 与 Redis 余额对比，漂移超过阈值告警；用于发现 Lua/写入异常。
 - **配置一致性**：见 §10。
-- **Redis 持久化要求**：开启 AOF（`appendfsync everysec`）与主从复制；Redis 完全丢失时，由最近快照 + `usage_ledger` + `quota_topup` 重建余额（RPO 为快照间隔）。
+- **已废止旧设计的 Redis 持久化要求**：开启 AOF（`appendfsync everysec`）与主从复制；Redis 完全丢失时，由最近快照 + `usage_ledger` + `quota_topup` 重建余额（RPO 为快照间隔）。
 
 ---
 
@@ -849,7 +861,7 @@ sequenceDiagram
 | 请求走私/头注入 | 不透传客户端 `Authorization`、`Host`、hop-by-hop 头；响应头白名单 |
 | 管理面接管 | 会话 Cookie 安全属性 + CSRF；密码 Argon2id；管理 API 限流；Token 可吊销；管理操作审计 |
 | 资源耗尽（超大请求/慢连接） | 请求体 10MB 上限；SSE 行 1MB 上限；TTFT/Idle/总时长超时；连接数上限；RPM/TPM 限流 |
-| 账单篡改 | 预扣/结算 Lua 原子化；账单事件流 + 幂等落库；日终对账；管理面额度调整留痕 |
+| 账单篡改 | 按 ADR-0012 使用 PostgreSQL 权威事务、账户锁与只追加事件；管理面额度调整留痕（内部对账只读，不自动修复） |
 | 依赖供应链 | 依赖版本锁定；CI 依赖漏洞扫描；镜像最小化与非 root 运行 |
 
 ---
@@ -872,8 +884,8 @@ sequenceDiagram
 | `penstock_guardrail_blocked_total` | Counter | `action` | 护栏拦截次数 |
 | `penstock_cache_lookup_total` / `penstock_cache_hit_total` | Counter | `logical_model` | 语义缓存命中率 |
 | `penstock_cache_saved_micros_total` | Counter | `logical_model` | 缓存命中节省金额估算 |
-| `penstock_ledger_pending_messages` | Gauge | — | 账单流待消费条数 |
-| `penstock_ledger_write_lag_seconds` | Gauge | — | 账单落库延迟 |
+| `penstock_ledger_pending_messages` | Gauge | — | 已废止旧 Redis 账务设计的账单流待消费条数（当前不存在） |
+| `penstock_ledger_write_lag_seconds` | Gauge | — | 已废止旧 Redis 账务设计的账单落库延迟（当前不存在） |
 | `penstock_upstream_active_streams` | Gauge | `channel_id` | 活跃流数 |
 | `penstock_redis_errors_total` | Counter | `operation` | Redis 调用错误 |
 
@@ -892,7 +904,7 @@ sequenceDiagram
 ### 12.4 健康检查
 
 - `GET /actuator/health/liveness`：进程存活。
-- `GET /actuator/health/readiness`：配置快照已加载 + Redis 可用（数据面核心依赖）；PostgreSQL 不可用不影响数据面就绪，但控制面相关端点返回 503。
+- `GET /actuator/health/readiness`：配置快照已加载 + Redis 可用（限流设计，组件尚未装配）；PostgreSQL 作为权威账务不可用时收费调用必须 fail-closed（拒绝且不调用上游），当前收费入口尚未装配；控制面相关端点返回 503。
 - 优雅停机期间 readiness 立即置为 `OUT_OF_SERVICE`。
 
 ---
@@ -905,14 +917,14 @@ sequenceDiagram
 | 上游流中途断开/Idle 超时（提交后） | 流错误/超时 | 不重试；按已下发文本结算；尽量发协议错误事件 | 流中断，已产生费用 | 自动 |
 | 客户端断开 | `doOnCancel`/`doFinally` | 取消上游、释放 DataBuffer、结算已下发用量 | — | 自动 |
 | 全部渠道熔断 | 路由无候选 | 直接返回 `503 UPSTREAM_UNAVAILABLE`，不预扣 | 503 | 熔断计时后半开探测 |
-| Redis 不可用 | 调用异常/超时 | 默认 fail-closed：鉴权仍可走 L1，但限流/预扣无法执行 → `503 DEPENDENCY_UNAVAILABLE`；可配置 fail-open 放行并告警 | 503（或放行但无计费保护） | Redis 恢复后自动；fail-open 期间产生的账单缺口记入指标 |
-| Redis 重启丢失数据 | 健康检查 | 余额由 PG 快照 + `usage_ledger` 重建；预扣键丢失导致在途请求结算 no-op | 在途请求可能少计费（有界） | 对账任务修复 |
-| PostgreSQL 不可用 | 健康检查/写入失败 | 数据面继续服务（配置在 L1、账单在 Redis Stream 积压）；控制面写操作失败；`LedgerWriter` 退避重试 | 数据面无影响；控制台只读/报错 | PG 恢复后自动追平 |
-| Ledger Stream 积压 | `ledger_write_lag_seconds` 告警 | 增加消费并发/批量；超过 MAXLEN 前必须恢复 | 账单延迟 | 扩容/排查 PG |
+| Redis 不可用 | 调用异常/超时 | 限流组件（ADR-0017）按 fail-closed 拒绝，不提供 fail-open；Redis 只保存临时限流状态，不是账务依赖。限流组件尚未装配，未收费开发入口不受影响 | 限流启用后 `503 DEPENDENCY_UNAVAILABLE` | Redis 恢复后自动 |
+| Redis 重启丢失数据 | 健康检查 | Redis 只保存临时限流状态，丢失计数会缩短限流保护，不影响 PostgreSQL 权威账务；不得以 Redis 重建余额 | 无账务影响 | 从 AOF/副本恢复 |
+| PostgreSQL 不可用 | 健康检查/写入失败 | PostgreSQL 是权威账务，收费调用 fail-closed：拒绝且不调用上游，不得放行后补账；控制面写操作失败。当前收费入口尚未装配，未收费开发入口不受影响 | 收费调用 `503 DEPENDENCY_UNAVAILABLE`；控制台只读/报错 | PG 恢复后先核对数据库与迁移/授权状态 |
+| Ledger Stream 积压（已废止旧设计） | — | ADR-0012 已取消 Redis Stream 账单缓冲，当前无此队列或指标；账务写入以 PostgreSQL 为准 | — | — |
 | Pub/Sub 消息丢失 | 周期 epoch 对账 | 60s 内全量重新加载配置 | 最长 60s 配置陈旧 | 自动 |
 | 语义缓存 embedding 失败 | 超时/异常 | fail-open 跳过缓存 | 无 | 自动 |
 | 护栏自动机重建失败 | 构建异常 | 保留旧版本并告警 | 无 | 修复词库后重试 |
-| 节点崩溃（流进行中） | 心跳消失 | 预扣键 TTL 到期自动失效；对账任务识别孤儿预扣 | 该请求无账单（有界） | 自动 |
+| 节点崩溃（流进行中） | 心跳消失 | 没有预扣键 TTL 兜底：DISPATCHED/UNKNOWN 请求保留冻结额并阻止该租户新预扣，不因 Redis 或预扣 TTL 自动失效。内部恢复扫描 `billing.recover` 与人工处置 `billing.resolve_unknown` 仅人工操作角色可执行，当前均为内部方法，未自动装配、未开放管理 HTTP API，周期调度与告警待交付 | 不确定请求保留 UNKNOWN，不自动退款 | 仅内部方法，待装配 |
 | 上游返回 401/403 | 响应码 | 不重试、不熔断；记录 `channel_auth_error` 并告警 | 透传 `UPSTREAM_REJECTED` | 管理员轮换渠道 Key |
 
 ---
@@ -936,13 +948,14 @@ sequenceDiagram
 | [0001](./adr/0001-modular-monolith-and-spi.md) | 模块化单体 + Maven 多模块 + SPI 隔离 | 低运维成本下保持清晰边界，支持多 Agent 并行 |
 | [0002](./adr/0002-reactive-data-plane-blocking-control-plane.md) | 数据面全响应式，控制面允许阻塞 JDBC 但线程隔离 | 数据面延迟与连接密度优先，控制面开发效率优先 |
 | [0003](./adr/0003-canonical-ir-and-protocol-codecs.md) | Canonical IR 置于 `penstock-common`，每协议一个有状态编解码会话 | 避免 O(N²) 转换组合，保证流式可增量翻译 |
-| [0004](./adr/0004-redis-lua-quota-and-stream-ledger.md) | Redis Lua 原子预扣结算 + Redis Stream 持久化账单缓冲 | 高并发下防超卖，同时避免内存队列崩溃丢账 |
+| [0004](./adr/0004-redis-lua-quota-and-stream-ledger.md) | 已被 [ADR-0012](./adr/0012-postgresql-durable-billing.md) 取代（历史）：Redis Lua 原子预扣结算 + Redis Stream 持久化账单缓冲 | 旧 Redis 账务方案，不得作为当前实现依据 |
 | [0005](./adr/0005-config-hot-reload.md) | Caffeine L1 + 版本化 Pub/Sub 广播 + 周期对账 | 毫秒级生效且能自愈消息丢失 |
 | [0006](./adr/0006-commit-point-fallback.md) | 以“首个内容分片写出”为提交点，之前可跨厂商重试 | 在不重复输出的前提下最大化请求成功率 |
 | [0007](./adr/0007-semantic-cache-isolation.md) | 语义缓存按租户/模型/系统提示/上下文/参数严格隔离 + pgvector | 防止多轮上下文与参数差异导致错误命中 |
 | [0008](./adr/0008-offline-tokenizer-jtokkit.md) | JTokkit 离线计数兜底，上游 usage 优先 | 断流/无 usage 时仍可计费，不引入额外网络依赖 |
 | [0009](./adr/0009-ledger-event-atomicity.md) | 账务事件原子性与恢复边界（Proposed） | 明确 Reconcile 与账单事件持久化之间的故障窗口 |
 | [0010](./adr/0010-config-release-and-rollback.md) | 配置验证、发布与回滚（Proposed） | 让热更新具备可审计版本和安全恢复路径 |
+| [0012](./adr/0012-postgresql-durable-billing.md) | PostgreSQL 持久账务采用权威事务（Accepted） | 取代 ADR-0004 的 Redis 权威方案；预扣无自动删除 TTL，UNKNOWN 保留冻结额 |
 
 ---
 
@@ -958,5 +971,5 @@ sequenceDiagram
 | 6 | 语义缓存 embedding 维度是否支持多模型 | 首期固定 1536，表结构预留迁移方案 | 架构 |
 | 7 | 首发是否要求 MCP 作为差异化能力 | 默认按 PRD MVP 分层；若列为首发核心则等量缩减其他 MVP 范围 | 产品 |
 | 8 | MVP 支持哪些入口协议与上游渠道 | OpenAI 兼容入口 + 一个第二协议 + 少量主流上游，具体清单开工前定稿 | 产品 / 架构 |
-| 9 | 结算及账单事件允许的 RPO、Redis 故障时服务策略 | ADR-0009 Proposed，需在 MVP 账务实现前验证并 Accepted | 架构 / 产品 |
+| 9 | 结算及账单事件允许的 RPO、Redis 故障时服务策略 | 已由 Accepted 的 ADR-0012 解决：PostgreSQL 权威账务，取代 ADR-0004 的 Redis 方案；见 §7.3 | 架构 / 产品 |
 | 10 | 配置发布首期是否需要按租户/流量灰度 | 首期全量发布 + 版本状态/回滚，灰度后续评估 | 产品 / 架构 |

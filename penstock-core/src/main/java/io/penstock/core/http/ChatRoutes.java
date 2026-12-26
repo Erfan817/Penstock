@@ -1,9 +1,11 @@
 package io.penstock.core.http;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import io.penstock.common.chat.ChatGateway;
@@ -25,20 +27,32 @@ import reactor.core.publisher.Mono;
 
 /** Development ingress. Bootstrap must install explicit header-only authentication. */
 public final class ChatRoutes {
+    /** Total deadline for receiving the complete request body, from subscription until completion. */
+    private static final Duration REQUEST_BODY_TIMEOUT = Duration.ofSeconds(30);
     private final ChatGateway gateway;
     private final Map<Protocol, ProtocolCodec> codecs;
     private final GatewayHttpErrors errors;
     private final int defaultMaxTokens;
+    private final Duration requestBodyTimeout;
     private final long publishedAt = Instant.now().getEpochSecond();
 
     public ChatRoutes(ChatGateway gateway, List<ProtocolCodec> codecs, GatewayHttpErrors errors, int defaultMaxTokens) {
+        this(gateway, codecs, errors, defaultMaxTokens, REQUEST_BODY_TIMEOUT);
+    }
+
+    public ChatRoutes(ChatGateway gateway, List<ProtocolCodec> codecs, GatewayHttpErrors errors, int defaultMaxTokens,
+            Duration requestBodyTimeout) {
         if (defaultMaxTokens < 1 || defaultMaxTokens > 1_000_000) {
             throw new IllegalArgumentException("Invalid default output token limit");
+        }
+        if (requestBodyTimeout.isZero() || requestBodyTimeout.isNegative()) {
+            throw new IllegalArgumentException("Invalid request body timeout");
         }
         this.gateway = gateway;
         this.codecs = codecs.stream().collect(Collectors.toUnmodifiableMap(ProtocolCodec::protocol, Function.identity()));
         this.errors = errors;
         this.defaultMaxTokens = defaultMaxTokens;
+        this.requestBodyTimeout = requestBodyTimeout;
     }
 
     public RouterFunction<ServerResponse> routes() {
@@ -60,7 +74,9 @@ public final class ChatRoutes {
                     || (protocol == Protocol.ANTHROPIC && !"2023-06-01".equals(incoming.headers().firstHeader("anthropic-version")))) {
                 throw new GatewayException(GatewayErrorCode.INVALID_REQUEST);
             }
-            return incoming.bodyToMono(byte[].class).defaultIfEmpty(new byte[0])
+            return incoming.bodyToMono(byte[].class).timeout(requestBodyTimeout)
+                    .onErrorMap(TimeoutException.class, error -> new GatewayException(GatewayErrorCode.INVALID_REQUEST))
+                    .defaultIfEmpty(new byte[0])
                     .map(body -> codec.decodeRequest(body, defaultMaxTokens).withMetadata(
                             new io.penstock.common.chat.CallMetadata(
                                     incoming.exchange().getResponse().getHeaders().getFirst("x-request-id"),

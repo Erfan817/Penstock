@@ -83,6 +83,35 @@ class BilledCompletionServiceTest {
             assertThat(calls).hasValue(0);
         }
     }
+    @Test void rejectsAmbientTransactionBeforeDurableDispatch() {
+        try(var service=service(Mono.just(response))) {
+            StepVerifier.create(service.complete("test-key",Protocol.OPENAI,requestId,request).contextWrite(context ->
+                            context.put(org.springframework.transaction.reactive.TransactionContext.class,
+                                    mock(org.springframework.transaction.reactive.TransactionContext.class))))
+                    .expectErrorSatisfies(error -> code(error,GatewayErrorCode.DEPENDENCY_UNAVAILABLE)).verify();
+            verifyNoInteractions(database);
+            assertThat(calls).hasValue(0);
+        }
+    }
+
+    @Test void validationFailureNeverPersistsDispatchOrInvokesProvider() {
+        var attempt = new ChatCompletionAttempt() {
+            @Override public java.util.concurrent.Flow.Publisher<ChatResponse> complete(ChatRequest ignored) {
+                calls.incrementAndGet();
+                return JdkFlowAdapter.publisherToFlowPublisher(Mono.just(response));
+            }
+            @Override public void validate(ChatRequest ignored) {
+                throw new GatewayException(GatewayErrorCode.UNSUPPORTED_CONVERSION);
+            }
+        };
+        try(var service = new BilledCompletionService(database,keys,ledger,List.of(route(attempt)),Duration.ofSeconds(2))) {
+            StepVerifier.create(service.complete("test-key",Protocol.OPENAI,requestId,request))
+                    .expectErrorSatisfies(error -> code(error,GatewayErrorCode.UNSUPPORTED_CONVERSION)).verify();
+            assertThat(calls).hasValue(0);
+            verifyNoInteractions(database);
+        }
+    }
+
     @Test void authenticationAndPreparationFailureNeverInvokeProvider() {
         when(keys.authenticate(any(),any(),any())).thenReturn(Mono.error(new GatewayException(GatewayErrorCode.KEY_DISABLED)));
         try(var service=service(Mono.just(response))) {

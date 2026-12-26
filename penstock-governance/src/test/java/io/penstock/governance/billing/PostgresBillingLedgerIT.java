@@ -33,8 +33,12 @@ class PostgresBillingLedgerIT {
     static PostgresBillingLedger ledger;
 
     private static org.flywaydb.core.Flyway migrations(String target) {
+        return migrations(POSTGRES.getDatabaseName(), target);
+    }
+
+    private static org.flywaydb.core.Flyway migrations(String database, String target) {
         var configuration = org.flywaydb.core.Flyway.configure()
-                .dataSource("jdbc:postgresql://" + POSTGRES.getHost() + ":" + mappedPort() + "/" + POSTGRES.getDatabaseName(),
+                .dataSource("jdbc:postgresql://" + POSTGRES.getHost() + ":" + mappedPort() + "/" + database,
                         POSTGRES.getUsername(), POSTGRES.getPassword())
                 .locations("classpath:db/billing").defaultSchema("public").cleanDisabled(true);
         if (target != null) { configuration.target(target); }
@@ -45,7 +49,7 @@ class PostgresBillingLedgerIT {
     static void migrate() throws Exception {
         // Exercise a real V1 -> latest upgrade and retain checksummed schema history.
         assertThat(migrations("1").migrate().migrationsExecuted).isEqualTo(1);
-        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(5);
+        assertThat(migrations(null).migrate().migrationsExecuted).isEqualTo(6);
         migrations(null).validate();
         assertThat(migrations(null).migrate().migrationsExecuted).isZero();
         try (var connection = jdbc(); var statement = connection.createStatement()) {
@@ -120,11 +124,75 @@ class PostgresBillingLedgerIT {
                     .isInstanceOf(java.sql.SQLException.class);
             statement.execute("RESET ROLE");
             try (var result = statement.executeQuery("SELECT count(*) FROM public.flyway_schema_history WHERE success")) {
-                result.next(); assertThat(result.getInt(1)).isEqualTo(6);
+                result.next(); assertThat(result.getInt(1)).isEqualTo(7);
             }
         }
         migrations(null).validate();
         invariant(tenant);
+    }
+
+    @Test
+    void v6ToV7UpgradeInstallsSkipLockedRecoveryAndPreservesExistingAuthorization() throws Exception {
+        String database = "billing_upgrade_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = jdbc(); var statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE " + database);
+        }
+        try {
+            assertThat(migrations(database, "6").migrate().migrationsExecuted).isEqualTo(6);
+            String beforeDefinition;
+            String beforeAcl;
+            try (var connection = jdbc(database); var statement = connection.createStatement()) {
+                try (var result = statement.executeQuery("SELECT pg_get_functiondef('billing.recover(integer)'::regprocedure),"
+                        + " prosecdef, array_to_string(proconfig, ',') FROM pg_proc"
+                        + " WHERE oid='billing.recover(integer)'::regprocedure")) {
+                    assertThat(result.next()).isTrue();
+                    beforeDefinition = result.getString(1);
+                    assertThat(result.getBoolean(2)).isTrue();
+                    assertThat(result.getString(3)).contains("search_path=pg_catalog, billing, pg_temp");
+                }
+                assertThat(beforeDefinition).doesNotContain("SKIP LOCKED");
+                String grants = java.nio.file.Files.readString(java.nio.file.Path.of(System.getProperty("penstock.project-root"))
+                        .resolve("deploy/billing-grants.sql"));
+                statement.execute(grants.lines().filter(line -> !line.startsWith("\\"))
+                        .collect(java.util.stream.Collectors.joining("\n"))
+                        .replace(":\"runtime_role\"", "\"test_runtime\"").replace(":\"operator_role\"", "\"test_operator\""));
+                try (var result = statement.executeQuery("SELECT has_function_privilege('test_operator','billing.recover(integer)','EXECUTE'),"
+                        + " has_function_privilege('test_runtime','billing.recover(integer)','EXECUTE'),"
+                        + " coalesce((SELECT proacl::text FROM pg_proc WHERE oid='billing.recover(integer)'::regprocedure),'')")) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getBoolean(1)).isTrue();
+                    assertThat(result.getBoolean(2)).isFalse();
+                    beforeAcl = result.getString(3);
+                }
+            }
+            assertThat(migrations(database, null).migrate().migrationsExecuted).isEqualTo(1);
+            migrations(database, null).validate();
+            try (var connection = jdbc(database); var statement = connection.createStatement()) {
+                try (var result = statement.executeQuery("SELECT pg_get_functiondef('billing.recover(integer)'::regprocedure),"
+                        + " prosecdef, array_to_string(proconfig, ',') FROM pg_proc"
+                        + " WHERE oid='billing.recover(integer)'::regprocedure")) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getString(1)).contains("FOR UPDATE OF a SKIP LOCKED");
+                    assertThat(result.getBoolean(2)).isTrue();
+                    assertThat(result.getString(3)).contains("search_path=pg_catalog, billing, pg_temp");
+                }
+                try (var result = statement.executeQuery("SELECT has_function_privilege('test_operator','billing.recover(integer)','EXECUTE'),"
+                        + " has_function_privilege('test_runtime','billing.recover(integer)','EXECUTE'),"
+                        + " coalesce((SELECT proacl::text FROM pg_proc WHERE oid='billing.recover(integer)'::regprocedure),''),"
+                        + " (SELECT count(*) FROM public.flyway_schema_history WHERE success)")) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getBoolean(1)).isTrue();
+                    assertThat(result.getBoolean(2)).isFalse();
+                    assertThat(result.getString(3)).isEqualTo(beforeAcl);
+                    assertThat(result.getInt(4)).isEqualTo(7);
+                }
+            }
+            assertThat(migrations(database, null).migrate().migrationsExecuted).isZero();
+        } finally {
+            try (var connection = jdbc(); var statement = connection.createStatement()) {
+                statement.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)");
+            }
+        }
     }
 
     @Test
@@ -373,6 +441,35 @@ class PostgresBillingLedgerIT {
             gatewayError(service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()),
                     io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
             assertThat(calls).hasValue(1);
+        }
+        invariant(tenant);
+    }
+
+    @Test
+    void billedCompletionRejectsCallerTransactionWithoutDispatchingUpstream() throws Exception {
+        UUID tenant = funded(100), requestId = UUID.randomUUID();
+        byte[] pepper = new byte[32]; new java.security.SecureRandom().nextBytes(pepper);
+        var issued = keys("test_operator", OPERATOR_PASSWORD, pepper).issue(
+                new io.penstock.governance.identity.IssueVirtualKeyCommand(tenant, UUID.randomUUID(), List.of("model"),
+                        List.of(io.penstock.common.chat.Protocol.OPENAI), null)).block();
+        var runtimeLedger = newLedger("test_runtime", RUNTIME_PASSWORD);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        io.penstock.common.chat.ChatCompletionAttempt attempt = incoming -> {
+            calls.incrementAndGet();
+            return reactor.adapter.JdkFlowAdapter.publisherToFlowPublisher(Mono.just(
+                    new io.penstock.common.chat.ChatResponse("id", "text", io.penstock.common.chat.FinishReason.STOP,
+                            new io.penstock.common.chat.Usage(1, 1))));
+        };
+        var connections = connections("test_runtime", RUNTIME_PASSWORD);
+        try (var service = completionService(org.springframework.r2dbc.core.DatabaseClient.create(connections), pepper, runtimeLedger, attempt)) {
+            var transactionManager = new org.springframework.r2dbc.connection.R2dbcTransactionManager(connections);
+            var transactional = org.springframework.transaction.reactive.TransactionalOperator.create(transactionManager);
+            gatewayError(transactional.execute(status -> service.complete(issued.plainKey(),
+                            io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat())).single(),
+                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+            assertThat(calls).hasValue(0);
+            assertThat(runtimeLedger.request(tenant, requestId).block()).isNull();
+            assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 0));
         }
         invariant(tenant);
     }
@@ -867,6 +964,62 @@ class PostgresBillingLedgerIT {
     }
 
     @Test
+    void recoverySkipsAnAccountLockedByAnotherTransactionAndRecoversTheNextTenantWithinBound() throws Exception {
+        UUID first = UUID.randomUUID(), next = UUID.randomUUID();
+        // PostgreSQL uuid order is canonical lowercase hex order, matching toString().
+        if (first.toString().compareTo(next.toString()) > 0) {
+            UUID swap = first; first = next; next = swap;
+        }
+        assertThat(first.toString()).isLessThan(next.toString());
+        UUID firstRequest = UUID.randomUUID(), nextRequest = UUID.randomUUID();
+        ledger.openAccount(first).block();
+        ledger.credit(first, UUID.randomUUID(), 100).block();
+        ledger.openAccount(next).block();
+        ledger.credit(next, UUID.randomUUID(), 100).block();
+        try (var connection = jdbc(); var statement = connection.createStatement();
+                var result = statement.executeQuery("SELECT tenant_id FROM billing.account WHERE tenant_id IN ('"
+                        + first + "','" + next + "') ORDER BY tenant_id")) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getObject(1, UUID.class)).isEqualTo(first);
+        }
+        ledger.reserve(command(first, firstRequest, 10, 20, 600)).block();
+        ledger.reserve(command(next, nextRequest, 10, 20, 600)).block();
+        expire(first);
+        expire(next);
+        var firstBefore = ledger.request(first, firstRequest).block();
+        var firstAccountBefore = ledger.account(first).block();
+        long firstEventsBefore = count(first, "true");
+
+        try (var holder = jdbc()) {
+            holder.setAutoCommit(false);
+            try {
+                // Hold the earlier tenant's account lock for the whole recovery attempt.
+                try (var lock = holder.prepareStatement("SELECT 1 FROM billing.account WHERE tenant_id=? FOR UPDATE")) {
+                    lock.setObject(1, first);
+                    try (var result = lock.executeQuery()) {
+                        assertThat(result.next()).isTrue();
+                    }
+                }
+                var recovered = ledger.recoverExpired(1).collectList().block(Duration.ofSeconds(2));
+                assertThat(recovered).extracting(BillingReservation::requestId).containsExactly(nextRequest);
+                assertThat(ledger.request(next, nextRequest).block().state()).isEqualTo(BillingReservation.State.RELEASED);
+                assertThat(ledger.account(next).block()).isEqualTo(new BillingAccount(next, 100, 0));
+                assertThat(ledger.request(first, firstRequest).block()).isEqualTo(firstBefore);
+                assertThat(ledger.account(first).block()).isEqualTo(firstAccountBefore);
+                assertThat(count(first, "true")).isEqualTo(firstEventsBefore);
+            } finally {
+                holder.rollback();
+            }
+        }
+        assertThat(ledger.request(first, firstRequest).block().state()).isEqualTo(BillingReservation.State.RESERVED);
+        assertThat(ledger.recoverExpired(1).collectList().block())
+                .extracting(BillingReservation::requestId).containsExactly(firstRequest);
+        assertThat(ledger.request(first, firstRequest).block().state()).isEqualTo(BillingReservation.State.RELEASED);
+        invariant(first);
+        invariant(next);
+    }
+
+    @Test
     void appendOnlyHistoryRejectsMutationAndFailedEventRollsBackAccount() throws Exception {
         UUID tenant = funded(100);
         try (var connection = jdbc(); var statement = connection.createStatement()) {
@@ -964,9 +1117,11 @@ class PostgresBillingLedgerIT {
         return new ReserveCommand(tenant, request, "a".repeat(64), input, output, 1_000_000, 1_000_000, lease);
     }
 
-    private static Connection jdbc() throws Exception {
+    private static Connection jdbc() throws Exception { return jdbc(POSTGRES.getDatabaseName()); }
+
+    private static Connection jdbc(String database) throws Exception {
         return DriverManager.getConnection("jdbc:postgresql://" + POSTGRES.getHost() + ":" + mappedPort()
-                + "/" + POSTGRES.getDatabaseName() + "?connectTimeout=2&socketTimeout=5", POSTGRES.getUsername(), POSTGRES.getPassword());
+                + "/" + database + "?connectTimeout=2&socketTimeout=5", POSTGRES.getUsername(), POSTGRES.getPassword());
     }
 
     private static int mappedPort() {

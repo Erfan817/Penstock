@@ -1,6 +1,6 @@
 # MVP 增量交付与当前验证范围
 
-更新于 2026-12-24，关联 MVP、FR-1、FR-2、FR-3.4、FR-3.5 和 NFR-3。完整 MVP 尚未完成，M1 与 M2 尚未开始。
+更新于 2026-12-26，关联 MVP、FR-1、FR-2、FR-3.4、FR-3.5 和 NFR-3。完整 MVP 尚未完成，M1 与 M2 尚未开始。
 
 ## 已交付的文本链路
 
@@ -100,13 +100,19 @@ ADR-0016 与 V6 将持久 Virtual Key、调用绑定、原子预扣、固定渠�
 
 当前交付分支的完整可达历史 Gitleaks 扫描通过。额外扫描所有本地引用时发现 4 条 Orca 检查点中的旧 keyPrefix 文档示例告警，与既有已确认示例一致，均不属于 HEAD 可达历史。未删除检查点、改写历史或扩大忽略规则。
 
+## 评审修复收尾
+
+在 `feat/mvp-model-gateway` 阶段性合并前，修复了评审发现的关键问题：收费编排拒绝外层 R2DBC 事务并在记账前校验渠道编码；网关区分传输中断与协议错误、保留拒绝状态、在 Done 后取消 SSE 读取，并只对本地渠道编码不兼容尝试备用渠道；Anthropic 初始 output token 不再伪装为最终用量；入口请求体读取限时 30 秒；账务 V7 恢复扫描跳过被其他事务锁定的租户；Maven Wrapper 在无 unzip 环境使用已校验 ZIP 解压，测试 PATH 采用显式工具清单并恢复可执行文件模式。技术设计、测试策略及运维文档已同步标记历史旧 Redis 账务模型和当前未装配边界。
+
+最终全仓 `-Pbilling-integration clean verify` 通过，共 555 项测试，无失败、错误或跳过，包含真实 PostgreSQL 33 项与 Redis 8 项，所有 JaCoCo 门禁通过。Wrapper 回归 7 项通过，默认与开发网关最终 JAR 冒烟均通过；Gitleaks 未发现泄漏，Trivy HIGH/CRITICAL 为 0。V7 真实迁移测试验证 V6→V7、Flyway 校验和及幂等重跑，恢复锁竞争回归验证跳过忙碌租户后其他租户可继续恢复。
+
 ## 独立 Redis RPM / TPM 限流增量
 
 ADR-0017 提供每租户 Key 的独立 RPM 检查和 TPM 预留，Lua 使用 Redis TIME 和有界秒桶，保守覆盖滚动 60 秒窗口，最多多限制约一秒。拒绝不计数或刷新 TTL，重试时间根据足量 Token 桶释放计算。每维最多 61 字段、TTL 120 秒，限额与增量最大 1,000,000,000,000。坏数据、超时和断连均拒绝放行，不重试，不重放断连命令，连接队列最多 256。
 
 RPM / TPM 与 PostgreSQL 财务事务独立，后续失败或取消不退回窗口用量。Redis 丢失计数可能缩短保护窗口，财务事实仍由 PostgreSQL 保存。组件不自动装配，不增加 HTTP 限流或实际 Retry-After 头，可信策略和收费编排接入待后续实现。
 
-全仓含真实存储共 513 项测试通过，无失败、错误或跳过，其中真实 PostgreSQL 30 项、Redis 8 项、限流单元测试 5 项。governance Java 行覆盖率为 345/349，即 98.9%。普通无容器构建、两个最终 JAR 冒烟、Gitleaks 工作区扫描和 Trivy HIGH/CRITICAL 扫描通过，最终 PARANOID 日志未出现泄漏报告。远程验收待本次推送。
+全仓含真实存储共 513 项测试通过，无失败、错误或跳过，其中真实 PostgreSQL 30 项、Redis 8 项、限流单元测试 5 项。governance Java 行覆盖率为 345/349，即 98.9%。普通无容器构建、两个最终 JAR 冒烟、Gitleaks 工作区扫描和 Trivy HIGH/CRITICAL 扫描通过，最终 PARANOID 日志未出现泄漏报告。提交 `02a0ad7` 的[远程五项验收](https://github.com/Erfan817/Penstock/actions/runs/51536914106)已全部通过。
 
 首次真实测试因 Docker 未运行失败，启动后重跑通过。首次全仓架构检查拒绝构造时读取 classpath 脚本的 java.io 依赖，现将唯一 Lua 源内置为 Java 文本常量，未放宽架构门禁。秒桶保守边界和不自动重连由本增量明确选择，后续连接替换须由装配层负责。
 

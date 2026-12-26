@@ -4,6 +4,7 @@ import static io.penstock.core.GatewayConfigurationTest.channel;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -30,6 +31,7 @@ import org.springframework.web.reactive.function.client.WebClientRequestExceptio
 import reactor.adapter.JdkFlowAdapter;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.netty.http.client.PrematureCloseException;
 import reactor.test.StepVerifier;
 
 class HttpChatGatewayTest {
@@ -363,23 +365,277 @@ class HttpChatGatewayTest {
         }
     }
 
+    @Test
+    void nonStreamingBodyReadInterruptionIsRetryable() {
+        try (var gateway = gateway(request -> Mono.just(request.url().getHost().equals("primary.invalid")
+                ? responseBodies(HttpStatus.OK, Flux.concat(Flux.just("{\"partial\":true}"),
+                        Flux.<String>error(PrematureCloseException.TEST_EXCEPTION)))
+                : response(HttpStatus.OK, "reply")))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false))))
+                    .assertNext(response -> assertThat(response.text()).isEqualTo("reply")).verifyComplete();
+            assertThat(requests).hasSize(2);
+        }
+        requests.clear();
+        try (var gateway = gateway(request -> Mono.just(responseBodies(HttpStatus.OK,
+                Flux.concat(Flux.just("{\"partial\":true}"), Flux.<String>error(new TestIoException("test reset"))))))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.singleAttempt("logical", "primary")
+                            .complete(request(false))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UPSTREAM_UNAVAILABLE)).verify();
+            assertThat(requests).hasSize(1);
+        }
+    }
+
+    @Test
+    void codecDecodeFailureRemainsNonRetryable() {
+        try (var gateway = gateway(request -> Mono.just(response(HttpStatus.OK, "not-json")), OPTIONS,
+                List.of(new TestCodec(Protocol.OPENAI, true), new TestCodec(Protocol.ANTHROPIC)))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.PROTOCOL_CONVERSION_ERROR))
+                    .verify();
+            assertThat(requests).hasSize(1);
+        }
+    }
+
+    @Test
+    void unsupportedTemperatureSkipsAnthropicAndCompletesOnCompatibleOpenAiFallback() {
+        var model = model(Protocol.ANTHROPIC, Protocol.OPENAI);
+        var codecs = List.<ProtocolCodec>of(new TestCodec(Protocol.ANTHROPIC), new TestCodec(Protocol.OPENAI));
+        try (var gateway = gateway(model, request -> Mono.just(request.url().getHost().equals("backup.invalid")
+                ? response(HttpStatus.OK, "reply") : response(HttpStatus.INTERNAL_SERVER_ERROR, "unexpected")),
+                OPTIONS, codecs)) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false, 1.5))))
+                    .assertNext(response -> assertThat(response.text()).isEqualTo("reply")).verifyComplete();
+            assertThat(requests).hasSize(1);
+            assertThat(requests.getFirst().url().getHost()).isEqualTo("backup.invalid");
+        }
+    }
+
+    @Test
+    void unsupportedTemperatureSkipsAnthropicAndStreamsFromCompatibleOpenAiFallback() {
+        var model = model(Protocol.ANTHROPIC, Protocol.OPENAI);
+        var codecs = List.<ProtocolCodec>of(new TestCodec(Protocol.ANTHROPIC), new TestCodec(Protocol.OPENAI));
+        try (var gateway = gateway(model, request -> Mono.just(request.url().getHost().equals("backup.invalid")
+                ? successfulStream() : response(HttpStatus.INTERNAL_SERVER_ERROR, "unexpected")),
+                OPTIONS, codecs)) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true, 1.5))))
+                    .expectNext(new ChatEvent.Start("stream"), new ChatEvent.TextDelta("hello"),
+                            new ChatEvent.UsageUpdate(new Usage(2, 3)),
+                            new ChatEvent.Finish(FinishReason.STOP), new ChatEvent.Done()).verifyComplete();
+            assertThat(requests).hasSize(1);
+            assertThat(requests.getFirst().url().getHost()).isEqualTo("backup.invalid");
+        }
+    }
+
+    @Test
+    void allUnsupportedChannelsKeepUnsupportedConversionForCompleteAndStream() {
+        var model = new GatewayModel("logical", 1024, List.of(
+                channel("primary", Protocol.ANTHROPIC, "https://primary.invalid"),
+                channel("backup", Protocol.ANTHROPIC, "https://backup.invalid")));
+        var codecs = List.<ProtocolCodec>of(new TestCodec(Protocol.ANTHROPIC));
+        try (var gateway = gateway(model, request -> Mono.error(new AssertionError("Unexpected network call")),
+                OPTIONS, codecs)) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false, 1.5))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UNSUPPORTED_CONVERSION))
+                    .verify();
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true, 1.5))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UNSUPPORTED_CONVERSION))
+                    .verify();
+            assertThat(requests).isEmpty();
+        }
+    }
+
+    @Test
+    void fixedAttemptDoesNotFallbackWhenItsChannelCannotExpressTheRequest() {
+        var model = model(Protocol.ANTHROPIC, Protocol.OPENAI);
+        var codecs = List.<ProtocolCodec>of(new TestCodec(Protocol.ANTHROPIC), new TestCodec(Protocol.OPENAI));
+        try (var gateway = gateway(model, request -> Mono.just(successfulStream()), OPTIONS, codecs)) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.singleAttempt("logical", "primary")
+                            .complete(request(false, 1.5))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UNSUPPORTED_CONVERSION))
+                    .verify();
+            assertThat(requests).isEmpty();
+        }
+    }
+
+    @Test
+    void otherProtocolConversionFailuresAreNotTreatedAsChannelIncompatibility() {
+        var model = model(Protocol.ANTHROPIC, Protocol.OPENAI);
+        var codecs = List.<ProtocolCodec>of(
+                new TestCodec(Protocol.ANTHROPIC, false, GatewayErrorCode.PROTOCOL_CONVERSION_ERROR),
+                new TestCodec(Protocol.OPENAI));
+        try (var gateway = gateway(model, request -> Mono.just(request.url().getHost().equals("backup.invalid")
+                ? successfulStream() : response(HttpStatus.OK, "reply")), OPTIONS, codecs)) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.PROTOCOL_CONVERSION_ERROR))
+                    .verify();
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.PROTOCOL_CONVERSION_ERROR))
+                    .verify();
+            assertThat(requests).isEmpty();
+        }
+    }
+
+    @Test
+    void decodeResponseUnsupportedConversionDoesNotFallback() {
+        var codecs = List.<ProtocolCodec>of(
+                new TestCodec(Protocol.OPENAI, false, null, GatewayErrorCode.UNSUPPORTED_CONVERSION),
+                new TestCodec(Protocol.ANTHROPIC));
+        try (var gateway = gateway(request -> Mono.just(response(HttpStatus.OK, "response")), OPTIONS, codecs)) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UNSUPPORTED_CONVERSION))
+                    .verify();
+            assertThat(requests).hasSize(1);
+        }
+    }
+
+    @Test
+    void streamDecoderUnsupportedConversionDoesNotFallback() {
+        try (var gateway = gateway(request -> Mono.just(sse(Flux.just(frame("start"), frame("unsupported")))))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UNSUPPORTED_CONVERSION))
+                    .verify();
+            assertThat(requests).hasSize(1);
+        }
+        requests.clear();
+        try (var gateway = gateway(request -> Mono.just(sse(Flux.just(
+                frame("start"), frame("text:hello"), frame("unsupported")))))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                    .expectNext(new ChatEvent.Start("stream"), new ChatEvent.TextDelta("hello"))
+                    .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UNSUPPORTED_CONVERSION))
+                    .verify();
+            assertThat(requests).hasSize(1);
+        }
+    }
+
+    @Test
+    void nonStreamingStatusRejectionIsNotReclassifiedByStalledReleaseBody() {
+        for (var status : List.of(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN)) {
+            requests.clear();
+            try (var gateway = gateway(request -> Mono.just(responseBodies(status, Flux.<String>never())))) {
+                StepVerifier.withVirtualTime(() -> JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false))))
+                        .thenAwait(Duration.ofSeconds(3))
+                        .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UPSTREAM_REJECTED))
+                        .verify();
+                assertThat(requests).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void nonStreamingStatusRejectionIsNotReclassifiedByFailedReleaseBody() {
+        for (var status : List.of(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN)) {
+            requests.clear();
+            try (var gateway = gateway(request -> Mono.just(responseBodies(status,
+                    Flux.<String>error(new IOException("test release failure")))))) {
+                StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.complete(request(false))))
+                        .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UPSTREAM_REJECTED))
+                        .verify();
+                assertThat(requests).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void streamingStatusRejectionIsNotReclassifiedByStalledReleaseBody() {
+        for (var status : List.of(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN)) {
+            requests.clear();
+            try (var gateway = gateway(request -> Mono.just(responseBodies(status, Flux.<String>never())))) {
+                StepVerifier.withVirtualTime(() ->
+                                JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                        .thenAwait(Duration.ofSeconds(5))
+                        .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UPSTREAM_REJECTED))
+                        .verify();
+                assertThat(requests).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void streamingStatusRejectionIsNotReclassifiedByFailedReleaseBody() {
+        for (var status : List.of(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN)) {
+            requests.clear();
+            try (var gateway = gateway(request -> Mono.just(responseBodies(status,
+                    Flux.<String>error(new IOException("test release failure")))))) {
+                StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                        .expectErrorSatisfies(error -> assertCode(error, GatewayErrorCode.UPSTREAM_REJECTED))
+                        .verify();
+                assertThat(requests).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void streamingBodyReadInterruptionBeforeContentCanFallback() {
+        try (var gateway = gateway(request -> Mono.just(request.url().getHost().equals("primary.invalid")
+                ? sse(Flux.concat(Flux.just(frame("start")), Flux.<String>error(PrematureCloseException.TEST_EXCEPTION)))
+                : successfulStream()))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                    .expectNext(new ChatEvent.Start("stream"), new ChatEvent.TextDelta("hello"),
+                            new ChatEvent.UsageUpdate(new Usage(2, 3)),
+                            new ChatEvent.Finish(FinishReason.STOP), new ChatEvent.Done()).verifyComplete();
+            assertThat(requests).hasSize(2);
+        }
+    }
+
+    @Test
+    void doneCancelsRemainingResponseBody() {
+        var cancelled = new AtomicBoolean();
+        var frames = Flux.concat(Flux.just(frame("start"), frame("text:hello"), frame("usage"), frame("finish"),
+                        frame("done")), Flux.<String>never())
+                .doOnCancel(() -> cancelled.set(true));
+        try (var gateway = gateway(request -> Mono.just(sse(frames)))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                    .expectNext(new ChatEvent.Start("stream"), new ChatEvent.TextDelta("hello"),
+                            new ChatEvent.UsageUpdate(new Usage(2, 3)),
+                            new ChatEvent.Finish(FinishReason.STOP), new ChatEvent.Done()).verifyComplete();
+            assertThat(cancelled).isTrue();
+            assertThat(requests).hasSize(1);
+        }
+    }
+
+    @Test
+    void eventsAfterDoneAreNotReadOrTurnedIntoAnError() {
+        var frames = Flux.concat(Flux.just(frame("start"), frame("text:hello"), frame("finish"), frame("done")),
+                Flux.just(frame("error")));
+        try (var gateway = gateway(request -> Mono.just(sse(frames)))) {
+            StepVerifier.create(JdkFlowAdapter.flowPublisherToFlux(gateway.stream(request(true))))
+                    .expectNext(new ChatEvent.Start("stream"), new ChatEvent.TextDelta("hello"),
+                            new ChatEvent.Finish(FinishReason.STOP), new ChatEvent.Done()).verifyComplete();
+            assertThat(requests).hasSize(1);
+        }
+    }
+
     private HttpChatGateway gateway(Function<ClientRequest, Mono<ClientResponse>> handler) {
         return gateway(handler, OPTIONS);
     }
 
     private HttpChatGateway gateway(Function<ClientRequest, Mono<ClientResponse>> handler, GatewayOptions options) {
+        return gateway(handler, options,
+                List.of(new TestCodec(Protocol.OPENAI), new TestCodec(Protocol.ANTHROPIC)));
+    }
+
+    private HttpChatGateway gateway(Function<ClientRequest, Mono<ClientResponse>> handler, GatewayOptions options,
+            List<ProtocolCodec> codecs) {
+        return gateway(model(), handler, options, codecs);
+    }
+
+    private HttpChatGateway gateway(GatewayModel model, Function<ClientRequest, Mono<ClientResponse>> handler,
+            GatewayOptions options, List<ProtocolCodec> codecs) {
         var client = WebClient.builder().exchangeFunction(request -> Mono.defer(() -> {
             requests.add(request);
             return handler.apply(request);
         })).build();
-        return new HttpChatGateway(List.of(model()),
-                List.of(new TestCodec(Protocol.OPENAI), new TestCodec(Protocol.ANTHROPIC)), options, client, client);
+        return new HttpChatGateway(List.of(model), codecs, options, client, client);
     }
 
     private static GatewayModel model() {
+        return model(Protocol.OPENAI, Protocol.ANTHROPIC);
+    }
+
+    private static GatewayModel model(Protocol primary, Protocol backup) {
         return new GatewayModel("logical", 1024, List.of(
-                channel("primary", Protocol.OPENAI, "https://primary.invalid"),
-                channel("backup", Protocol.ANTHROPIC, "https://backup.invalid")));
+                channel("primary", primary, "https://primary.invalid"),
+                channel("backup", backup, "https://backup.invalid")));
     }
 
     private static ChatRequest request(boolean stream) {
@@ -387,8 +643,19 @@ class HttpChatGatewayTest {
                 stream, true, 32, null, null, List.of());
     }
 
+    private static ChatRequest request(boolean stream, Double temperature) {
+        return new ChatRequest("logical", List.of(new ChatMessage(ChatMessage.Role.USER, "test prompt")),
+                stream, true, 32, temperature, null, List.of());
+    }
+
     private static ClientResponse response(HttpStatus status, String body) {
         return ClientResponse.create(status).header("Content-Type", "application/json").body(body).build();
+    }
+
+    private static ClientResponse responseBodies(HttpStatus status, Flux<String> bodies) {
+        return ClientResponse.create(status).header("Content-Type", "application/json")
+                .body(bodies.map(body -> new DefaultDataBufferFactory()
+                        .wrap(body.getBytes(StandardCharsets.UTF_8)))).build();
     }
 
     private static String frame(String data) {
@@ -414,11 +681,25 @@ class HttpChatGatewayTest {
         assertThat(((GatewayException) error).code()).isEqualTo(code);
     }
 
-    private record TestCodec(Protocol protocol) implements ProtocolCodec {
+    private record TestCodec(Protocol protocol, boolean failDecode, GatewayErrorCode encodeFailure,
+            GatewayErrorCode decodeFailure) implements ProtocolCodec {
+        TestCodec(Protocol protocol) { this(protocol, false, null, null); }
+        TestCodec(Protocol protocol, boolean failDecode) { this(protocol, failDecode, null, null); }
+        TestCodec(Protocol protocol, boolean failDecode, GatewayErrorCode encodeFailure) {
+            this(protocol, failDecode, encodeFailure, null);
+        }
         @Override public CapabilityProfile capabilities() { return CapabilityProfile.textOnly(protocol); }
         @Override public ChatRequest decodeRequest(byte[] payload, int defaultMaxTokens) { throw new UnsupportedOperationException(); }
-        @Override public byte[] encodeRequest(ChatRequest request, String physicalModel) { return physicalModel.getBytes(StandardCharsets.UTF_8); }
+        @Override public byte[] encodeRequest(ChatRequest request, String physicalModel) {
+            if (encodeFailure != null) { throw new GatewayException(encodeFailure); }
+            if (protocol == Protocol.ANTHROPIC && request.temperature() != null && request.temperature() > 1) {
+                throw new GatewayException(GatewayErrorCode.UNSUPPORTED_CONVERSION);
+            }
+            return physicalModel.getBytes(StandardCharsets.UTF_8);
+        }
         @Override public ChatResponse decodeResponse(byte[] payload) {
+            if (decodeFailure != null) { throw new GatewayException(decodeFailure); }
+            if (failDecode) { throw new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR); }
             return new ChatResponse("response", new String(payload, StandardCharsets.UTF_8), FinishReason.STOP, null);
         }
         @Override public byte[] encodeResponse(ChatResponse response, String logicalModel) { throw new UnsupportedOperationException(); }
@@ -437,6 +718,7 @@ class HttpChatGatewayTest {
                         case "finish" -> List.of(new ChatEvent.Finish(FinishReason.STOP));
                         case "done" -> { done = true; yield List.of(new ChatEvent.Done()); }
                         case "error" -> throw new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR);
+                        case "unsupported" -> throw new GatewayException(GatewayErrorCode.UNSUPPORTED_CONVERSION);
                         default -> List.of();
                     };
                 }
@@ -445,5 +727,9 @@ class HttpChatGatewayTest {
                 }
             };
         }
+    }
+
+    private static final class TestIoException extends IOException {
+        private TestIoException(String message) { super(message); }
     }
 }

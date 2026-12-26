@@ -15,6 +15,8 @@ import tools.jackson.databind.JsonNode;
 
 final class AnthropicDecoder extends TextStreamDecoder {
     private final UsageAccumulator usage = new UsageAccumulator(false);
+    /** Only a message_delta output counter confirms final usage; the message_start seed does not. */
+    private boolean outputConfirmed;
     private boolean blockOpen;
     private long nextBlock;
 
@@ -39,8 +41,8 @@ final class AnthropicDecoder extends TextStreamDecoder {
                 reject(message, "error");
                 events.add(new ChatEvent.Start(id(message.path("id"))));
                 started = true;
+                // message_start may seed an initial output_tokens count (often zero), but it is not final usage.
                 usage.read(message.path("usage"));
-                addUsage(events);
             }
             case "content_block_start" -> {
                 require(started && !finished && !blockOpen);
@@ -69,7 +71,11 @@ final class AnthropicDecoder extends TextStreamDecoder {
                 JsonNode delta = object(root.path("delta"));
                 fields(delta, Set.of("stop_reason", "stop_sequence"));
                 validateStopSequence(delta);
-                usage.read(root.path("usage"));
+                JsonNode reportedUsage = root.path("usage");
+                usage.read(reportedUsage);
+                if (reportedUsage.isObject() && reportedUsage.hasNonNull("output_tokens")) {
+                    outputConfirmed = true;
+                }
                 addUsage(events);
                 if (delta.hasNonNull("stop_reason")) {
                     require(!finished);
@@ -91,6 +97,7 @@ final class AnthropicDecoder extends TextStreamDecoder {
     }
 
     private void addUsage(List<ChatEvent> events) {
+        if (!outputConfirmed) { return; }
         Usage current = usage.known();
         if (current != null) { events.add(new ChatEvent.UsageUpdate(current)); }
     }

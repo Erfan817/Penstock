@@ -74,18 +74,65 @@ class AnthropicStreamTest {
     }
 
     @Test
-    void initialOutputZeroIsRealButMissingOutputIsNeverInvented() {
+    void initialOutputZeroIsNotFinalUntilTerminalUsageConfirmsIt() {
         var decoder = new AnthropicCodec().newDecoder();
         assertThat(decoder.accept(start("{\"input_tokens\":9,\"output_tokens\":0}")))
-                .containsExactly(new ChatEvent.Start("msg1"), new ChatEvent.UsageUpdate(new Usage(9, 0)));
+                .containsExactly(new ChatEvent.Start("msg1"));
+        assertThat(decoder.accept(BLOCK)).isEmpty();
+        assertThat(decoder.accept(TEXT)).containsExactly(new ChatEvent.TextDelta("你好🌊"));
+        assertThat(decoder.accept(STOP_BLOCK)).isEmpty();
         assertThat(decoder.accept(FINISH)).containsExactly(new ChatEvent.UsageUpdate(new Usage(9, 2)), new ChatEvent.Finish(FinishReason.STOP));
-        decoder.accept(DONE);
+        assertThat(decoder.accept(DONE)).containsExactly(new ChatEvent.Done());
         decoder.verifyComplete();
-        var partial = new AnthropicCodec().newDecoder();
-        partial.accept(START);
-        assertThat(partial.accept(finish("end_turn", "{}"))).containsExactly(new ChatEvent.Finish(FinishReason.STOP));
-        partial.accept(DONE);
-        partial.verifyComplete();
+    }
+
+    @Test
+    void missingTerminalUsageAfterInitialOutputZeroRemainsUnknown() {
+        var decoder = new AnthropicCodec().newDecoder();
+        assertThat(decoder.accept(start("{\"input_tokens\":9,\"output_tokens\":0}")))
+                .containsExactly(new ChatEvent.Start("msg1"));
+        assertThat(decoder.accept(BLOCK)).isEmpty();
+        assertThat(decoder.accept(TEXT)).containsExactly(new ChatEvent.TextDelta("你好🌊"));
+        assertThat(decoder.accept(STOP_BLOCK)).isEmpty();
+        assertThat(decoder.accept(anthropic("message_delta",
+                ",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}")))
+                .containsExactly(new ChatEvent.Finish(FinishReason.STOP));
+        assertThat(decoder.accept(DONE)).containsExactly(new ChatEvent.Done());
+        decoder.verifyComplete();
+
+        var emptyUsage = new AnthropicCodec().newDecoder();
+        emptyUsage.accept(START);
+        assertThat(emptyUsage.accept(finish("end_turn", "{}"))).containsExactly(new ChatEvent.Finish(FinishReason.STOP));
+        emptyUsage.accept(DONE);
+        emptyUsage.verifyComplete();
+    }
+
+    @Test
+    void terminalUsageWithOnlyInputAfterInitialOutputZeroRemainsUnknown() {
+        var decoder = new AnthropicCodec().newDecoder();
+        assertThat(decoder.accept(start("{\"input_tokens\":9,\"output_tokens\":0}")))
+                .containsExactly(new ChatEvent.Start("msg1"));
+        decoder.accept(BLOCK);
+        decoder.accept(TEXT);
+        decoder.accept(STOP_BLOCK);
+        assertThat(decoder.accept(finish("end_turn", "{\"input_tokens\":9}")))
+                .containsExactly(new ChatEvent.Finish(FinishReason.STOP));
+        assertThat(decoder.accept(DONE)).containsExactly(new ChatEvent.Done());
+        decoder.verifyComplete();
+    }
+
+    @Test
+    void terminalUsageWithExplicitZeroOutputConfirmsFinalUsage() {
+        var decoder = new AnthropicCodec().newDecoder();
+        assertThat(decoder.accept(start("{\"input_tokens\":9,\"output_tokens\":0}")))
+                .containsExactly(new ChatEvent.Start("msg1"));
+        decoder.accept(BLOCK);
+        decoder.accept(TEXT);
+        decoder.accept(STOP_BLOCK);
+        assertThat(decoder.accept(finish("end_turn", "{\"output_tokens\":0}")))
+                .containsExactly(new ChatEvent.UsageUpdate(new Usage(9, 0)), new ChatEvent.Finish(FinishReason.STOP));
+        assertThat(decoder.accept(DONE)).containsExactly(new ChatEvent.Done());
+        decoder.verifyComplete();
     }
 
     static Stream<Arguments> truncated() {
@@ -172,6 +219,33 @@ class AnthropicStreamTest {
         var invalid = new AnthropicCodec().newDecoder();
         invalid.accept(START);
         error(PROTOCOL_CONVERSION_ERROR, () -> invalid.accept(anthropic("message_delta", ",\"delta\":{}")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cache_read_input_tokens", "cache_creation_input_tokens"})
+    void rejectsNonZeroCacheTokenCountsInStreams(String field) {
+        var started = new AnthropicCodec().newDecoder();
+        error(UNSUPPORTED_CONVERSION, () -> started.accept(start("{\"input_tokens\":0,\"output_tokens\":10,\"" + field + "\":1000}")));
+        var delta = new AnthropicCodec().newDecoder();
+        delta.accept(START);
+        error(UNSUPPORTED_CONVERSION, () -> delta.accept(finish("end_turn", "{\"output_tokens\":10,\"" + field + "\":1000}")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cache_read_input_tokens", "cache_creation_input_tokens"})
+    void acceptsZeroNullAndAbsentCacheTokenCountsInStreams(String field) {
+        var decoder = new AnthropicCodec().newDecoder();
+        assertThat(decoder.accept(start("{\"input_tokens\":0,\"" + field + "\":0}")))
+                .containsExactly(new ChatEvent.Start("msg1"));
+        assertThat(decoder.accept(finish("end_turn", "{\"output_tokens\":10,\"" + field + "\":null}")))
+                .containsExactly(new ChatEvent.UsageUpdate(new Usage(0, 10)), new ChatEvent.Finish(FinishReason.STOP));
+        decoder.accept(DONE);
+        decoder.verifyComplete();
+        var legacy = new AnthropicCodec().newDecoder();
+        assertThat(legacy.accept(START)).containsExactly(new ChatEvent.Start("msg1"));
+        assertThat(legacy.accept(FINISH)).containsExactly(new ChatEvent.UsageUpdate(new Usage(9, 2)), new ChatEvent.Finish(FinishReason.STOP));
+        legacy.accept(DONE);
+        legacy.verifyComplete();
     }
 
     @Test

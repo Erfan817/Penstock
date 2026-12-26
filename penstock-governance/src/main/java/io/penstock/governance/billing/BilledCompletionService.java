@@ -59,9 +59,11 @@ public final class BilledCompletionService implements AutoCloseable {
         this.database = Objects.requireNonNull(database);
     }
 
-    /** The server supplies a stable request UUID. Replays fail closed and never call the provider again. */
+    /** The server supplies a stable request UUID. Replays fail closed and never call the provider again.
+     * An ambient R2DBC transaction is rejected so dispatch durability cannot depend on a caller's transaction.
+     */
     public Mono<ChatResponse> complete(@Nullable String plaintextKey, Protocol protocol, UUID requestId, ChatRequest request) {
-        return Mono.defer(() -> {
+        return Mono.defer(() -> rejectAmbientTransaction().then(Mono.defer(() -> {
             if (request.stream()) { return Mono.error(new GatewayException(GatewayErrorCode.UNSUPPORTED_CONVERSION)); }
             var route = routes.get(request.model());
             return keys.authenticate(plaintextKey, protocol, request.model()).flatMap(identity -> {
@@ -71,7 +73,8 @@ public final class BilledCompletionService implements AutoCloseable {
                 }
                 var owner = UUID.randomUUID();
                 return Mono.fromCallable(() -> fingerprint(request, protocol)).subscribeOn(fingerprints)
-                        .flatMap(digest -> Mono.usingWhen(Mono.just(owner),
+                        .flatMap(digest -> Mono.fromRunnable(() -> route.attempt().validate(request))
+                                .then(Mono.usingWhen(Mono.just(owner),
                                 ignored -> prepare(identity.tenantId(), requestId, owner, identity.keyId(), identity.version(),
                                         protocol, request, route, digest)
                                         .then(dispatch(identity.tenantId(), requestId, owner))
@@ -82,9 +85,19 @@ public final class BilledCompletionService implements AutoCloseable {
                                 (ignored, failure) -> abort(identity.tenantId(), requestId, owner)
                                         .onErrorResume(cleanup -> Mono.empty()),
                                 ignored -> abort(identity.tenantId(), requestId, owner)
-                                        .onErrorResume(cleanup -> Mono.empty())));
+                                        .onErrorResume(cleanup -> Mono.empty()))));
             });
-        }).onErrorMap(BilledCompletionService::safe);
+        }))).onErrorMap(BilledCompletionService::safe);
+    }
+
+    private static Mono<Void> rejectAmbientTransaction() {
+        return Mono.deferContextual(context -> {
+            if (context.hasKey(org.springframework.transaction.reactive.TransactionContext.class)
+                    || context.hasKey(org.springframework.transaction.reactive.TransactionContextManager.class)) {
+                return Mono.error(new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE));
+            }
+            return Mono.empty();
+        });
     }
 
     private Mono<Void> prepare(UUID tenant, UUID requestId, UUID owner, UUID keyId, long version, Protocol protocol,

@@ -38,6 +38,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: verify Maven Wrapper extraction without network access
+        run: python -I scripts/test_mvnw_wrapper.py
       - name: run packaged application smoke checks
         run: python -I scripts/smoke.py
       - name: run packaged development gateway smoke checks
