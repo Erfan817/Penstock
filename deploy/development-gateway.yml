@@ -1,0 +1,14 @@
+# Explicit opt-in development only. Supply credentials through environment variables.
+penstock:
+  gateway:
+    development-enabled: true
+    access-key: ${PENSTOCK_DEVELOPMENT_ACCESS_KEY}
+    models:
+      - name: ${PENSTOCK_LOGICAL_MODEL:development-model}
+        max-output-tokens: ${PENSTOCK_MAX_OUTPUT_TOKENS:1024}
+        channels:
+          - id: development
+            protocol: ${PENSTOCK_UPSTREAM_PROTOCOL:OPENAI}
+            base-url: ${PENSTOCK_UPSTREAM_BASE_URL}
+            physical-model: ${PENSTOCK_UPSTREAM_MODEL}
+            api-key: ${PENSTOCK_UPSTREAM_KEY}

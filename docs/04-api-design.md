@@ -1,0 +1,309 @@
+# Penstock API 设计规范
+
+> 状态：Draft · 版本：v0.2 · 更新：2026-12-22
+> 本文档定义数据面（`/v1/**`、`/v1beta/**`、`/mcp/**`）与管理面（`/admin/api/v1/**`）的接口契约。实现与前端类型以本文档与 OpenAPI 为准。
+
+---
+
+## 1. 通用约定
+
+默认关闭业务调用入口，仅 GET `/actuator/health`、`/actuator/health/liveness`、`/actuator/health/readiness` 及独立管理监听的 `/actuator/prometheus` 可公开读取。下节的开发网关必须显式启用，生产鉴权、租户账务与管理 API 尚未实现。部署边界见运维手册 §3.5。
+
+- 数据面端点协议格式尽量与对应厂商原生 API 保持兼容，便于现有 SDK 直接接入；网关特有错误码通过协议错误体中的 `code` 字段与响应头 `x-penstock-error-code` 暴露。
+- 请求/响应编码：`application/json; charset=utf-8`；流式为 `text/event-stream`。
+- 响应头：
+  - `x-request-id`：网关生成的请求 ID（UUIDv7），所有响应都返回。
+  - `traceparent`：W3C Trace Context（网关生成或透传）。
+  - `x-penstock-error-code`：仅错误响应返回。
+  - `Retry-After`：`429` 与部分 `503` 响应返回（秒）。
+- 请求体大小上限 10MB，超限返回 `413 PAYLOAD_TOO_LARGE`。请求体须在 30 秒内完整送达，否则取消读取并返回 `400 INVALID_REQUEST`。
+- SSE 响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`；无数据时每 15 秒发送注释行 `: ping\n\n`。
+
+---
+
+### 1.1 当前可用的文本开发入口
+
+本节属于 MVP 文本链路增量，不表示完整 MVP 已验收。显式开发模式仅实现 GET `/v1/models`、POST `/v1/chat/completions` 和 POST `/v1/messages`。响应携带 `x-penstock-mode: unbilled-development`。访问 Key 从运行环境注入，OpenAI 入口读取 Bearer，Anthropic 入口读取 x-api-key 并要求 `anthropic-version=2023-06-01`，不接受 Cookie、Basic 或查询参数鉴权。生产 Virtual Key、租户、限流、账务与管理 API 仍待后续实现。
+
+支持文本、开头的 system 消息、非流式与 SSE、max_tokens、temperature、top_p、停止词与真实 provider usage。逻辑模型通过启动配置绑定上游，响应返回逻辑模型别名，客户端凭证不透传。图片、工具、推理字段与结构化输出被明确拒绝，能力详情见技术设计 §5。
+
+当前限制包括 Anthropic message_start 在未知 usage 时省略该字段，最终 message_delta 补已知计数，不承诺严格依赖初始 usage 的 SDK 兼容。OpenAI 流式上游必须支持 stream_options.include_usage，暂不对该字段执行自动降级重试。当前不主动生成 SSE 心跳。缺省首字 5 秒、空闲 15 秒和总时长 300 秒，错误在首帧前返回协议 JSON 状态，提交后 Anthropic 输出 error 事件，OpenAI 结束异常流，不伪造成功结束标记。
+
+独立持久 Virtual Key 与内部非流式收费编排已提供组件实现，尚未装配到这些端点。内部编排拒绝流式请求，对重复租户请求号返回安全失败且不再次调用上游，缺失或超出预扣上限的 usage 不返回成功。该行为尚未形成收费 HTTP 请求号、状态查询或冲突响应契约，不能据此通过开发端点收费。独立 Redis 限流组件返回 allowed 和重试秒数，尚未接入端点，不表示这些端点已有 RPM/TPM 保护或实际 Retry-After 头。开发配置和独立 JAR 验证见运维手册 §3.6。
+
+---
+
+## 2. 数据面端点
+
+### 2.1 OpenAI 兼容
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `POST` | `/v1/chat/completions` | 聊天补全，支持 `stream=true`；认证 `Authorization: Bearer sk-pen-...` |
+| `POST` | `/v1/embeddings` | 文本向量，非流式 |
+| `GET` | `/v1/models` | 返回当前 Key 可见的逻辑模型列表（OpenAI `list` 格式） |
+
+### 2.2 Anthropic 兼容
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `POST` | `/v1/messages` | 消息补全，支持 `stream=true`；认证 `x-api-key: sk-pen-...` 与 `anthropic-version` 头（透传/校验） |
+
+### 2.3 Gemini 兼容
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `POST` | `/v1beta/models/{model}:generateContent` | 非流式生成 |
+| `POST` | `/v1beta/models/{model}:streamGenerateContent` | 流式生成；支持 `?alt=sse`；认证 `x-goog-api-key` 或查询参数 `key` |
+
+### 2.4 通用请求头（可选）
+
+| 请求头 | 说明 |
+| :--- | :--- |
+| `x-penstock-cache: off` | 本次请求跳过语义缓存（仅对允许的 Key 生效） |
+| `x-request-id` | 调用方自带的请求 ID（仅用于日志关联，不保证唯一性，网关仍生成内部 ID） |
+
+### 2.5 MCP 端点
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `POST` | `/mcp/{workspace}` | JSON-RPC 2.0 请求；响应为 `application/json` 或 `text/event-stream`；认证 `Authorization: Bearer sk-pen-...` |
+| `GET` | `/mcp/{workspace}` | 服务端推送 SSE 流（需携带 `Mcp-Session-Id`） |
+
+---
+
+## 3. 统一错误码
+
+### 3.1 错误码表
+
+| 错误码 | HTTP | 默认消息 | 触发场景 |
+| :--- | :---: | :--- | :--- |
+| `INVALID_REQUEST` | 400 | Invalid request | 请求体非法、缺少必填字段、参数越界 |
+| `UNSUPPORTED_CONVERSION` | 400 | Unsupported protocol conversion | 关键能力无法在目标协议表达（如多模态发往纯文本模型） |
+| `CONTEXT_LENGTH_EXCEEDED` | 400 | Context length exceeded | 输入超过逻辑模型上下文限制 |
+| `GUARDRAIL_BLOCKED` | 400 | Request blocked by guardrail | 敏感词 `BLOCK` 策略命中 |
+| `AUTHENTICATION_FAILED` | 401 | Invalid or missing API key | Key 缺失/格式错误/校验失败 |
+| `KEY_EXPIRED` | 401 | API key expired | Key 已过期 |
+| `KEY_DISABLED` | 401 | API key disabled | Key 被禁用 |
+| `QUOTA_EXHAUSTED` | 402 | Insufficient quota | 余额不足以完成预扣 |
+| `PERMISSION_DENIED` | 403 | Model not allowed for this key | 模型不在白名单或端点无权限 |
+| `MODEL_NOT_FOUND` | 404 | Model not found | 逻辑模型不存在或未启用 |
+| `PAYLOAD_TOO_LARGE` | 413 | Payload too large | 请求体或 SSE 行超限 |
+| `RPM_LIMIT_EXCEEDED` | 429 | RPM limit exceeded | RPM 超限 |
+| `TPM_LIMIT_EXCEEDED` | 429 | TPM limit exceeded | TPM 超限 |
+| `UPSTREAM_REJECTED` | 400 / 502 | Upstream rejected request | 上游返回不可重试的 4xx（透传原因摘要） |
+| `UPSTREAM_ERROR` | 502 | Upstream error | 上游返回 5xx 且全部重试失败 |
+| `UPSTREAM_UNAVAILABLE` | 503 | No healthy upstream channel | 无可用渠道 / 全部 Fallback 失败 |
+| `UPSTREAM_TIMEOUT` | 504 | Upstream timeout | 全部候选均超时 |
+| `PROTOCOL_CONVERSION_ERROR` | 502 | Protocol conversion failed | 编解码内部异常 |
+| `DEPENDENCY_UNAVAILABLE` | 503 | Dependency unavailable | Redis 等关键依赖不可用（fail-closed） |
+| `INTERNAL_ERROR` | 500 | Internal error | 未预期异常 |
+
+### 3.2 各协议错误响应格式
+
+错误响应必须按**入口协议**格式返回，并同时携带 `x-penstock-error-code` 响应头。
+
+**OpenAI 格式**
+
+```json
+{
+  "error": {
+    "message": "TPM limit exceeded. Retry after 12 seconds.",
+    "type": "rate_limit_error",
+    "param": null,
+    "code": "TPM_LIMIT_EXCEEDED"
+  }
+}
+```
+
+`type` 映射：`invalid_request_error`（400/413）、`authentication_error`（401）、`permission_error`（402/403）、`not_found_error`（404）、`rate_limit_error`（429）、`server_error`（5xx）。
+
+**Anthropic 格式**
+
+```json
+{
+  "type": "error",
+  "error": {
+    "type": "rate_limit_error",
+    "message": "TPM limit exceeded. Retry after 12 seconds.",
+    "code": "TPM_LIMIT_EXCEEDED"
+  }
+}
+```
+
+`type` 映射：`invalid_request_error`、`authentication_error`、`permission_error`、`not_found_error`、`rate_limit_error`、`api_error`、`overloaded_error`。
+
+**Gemini 格式**
+
+```json
+{
+  "error": {
+    "code": 429,
+    "message": "TPM limit exceeded. Retry after 12 seconds.",
+    "status": "RESOURCE_EXHAUSTED",
+    "details": [
+      { "@type": "type.googleapis.com/penstock.error.v1.ErrorDetail", "reason": "TPM_LIMIT_EXCEEDED", "retryAfterSeconds": 12 }
+    ]
+  }
+}
+```
+
+`status` 映射：`INVALID_ARGUMENT`（400）、`UNAUTHENTICATED`（401）、`PERMISSION_DENIED`（403）、`NOT_FOUND`（404）、`RESOURCE_EXHAUSTED`（429）、`FAILED_PRECONDITION`（402）、`INTERNAL`（500）、`UNAVAILABLE`（503）、`DEADLINE_EXCEEDED`（504）。
+
+### 3.3 流内错误
+
+提交点之后上游出错时：Anthropic 入口按规范发送 `event: error` 事件；OpenAI 与 Gemini 入口关闭流（已发出的 HTTP 状态无法更改），并通过日志、指标与审计记录 `status=ABORTED` 与错误码。流开始前的所有错误都使用 §3.2 的非流式错误响应。
+
+---
+
+## 4. SSE 约定
+
+- 每个事件以 `\n\n` 结束；`data:` 行内为单行 JSON。
+- OpenAI 流：`data: {chat.completion.chunk}\n\n` … `data: [DONE]\n\n`。
+- Anthropic 流：`event: <type>\ndata: {json}\n\n`，事件顺序遵循 Anthropic 规范。
+- Gemini 流：每条 `data: {GenerateContentResponse}\n\n`，末条包含 `finishReason` 与 `usageMetadata`。
+- 语义缓存命中回放时，事件序列必须与真实上游流的结构一致（包括 usage 分片与结束标记）。
+- 心跳注释 `: ping` 可以被任何时刻插入，不改变事件序列。
+
+---
+
+## 5. 管理 API（`/admin/api/v1/**`）
+
+### 5.1 认证与权限
+
+当前管理 HTTP API 尚未实现。ADR-0015 的持久 Virtual Key 为独立内部组件，创建、禁用、租户暂停/恢复与审计同事务，运行服务只能验证凭据，管理服务只能执行管理函数，不能直接读取摘要表。该组件不验证最终管理员身份，也未接入现有开发入口。创建结果包含一次性明文，响应丢失不能重取同一密钥，列表、轮换和孤儿 Key 处理待管理 API 实现。空模型/协议白名单拒绝，禁用和暂停对下一次数据库鉴权生效，已鉴权的在途调用不会自动取消。以下会话与角色描述仍是待实现契约。
+
+- 控制台：`POST /auth/login`（用户名 + 密码）建立会话 Cookie；写操作需 `X-CSRF-Token` 头。
+- 自动化：`Authorization: Bearer pen_adm_...`。
+- 角色：`ADMIN`、`TENANT_OWNER`。`TENANT_OWNER` 的请求只能访问自身租户数据；越权返回 `403 PERMISSION_DENIED`。
+
+### 5.2 响应封装
+
+成功：
+
+```json
+{
+  "code": "OK",
+  "message": "success",
+  "data": { },
+  "requestId": "0193..."
+}
+```
+
+失败（HTTP 状态码同时反映错误类别）：
+
+```json
+{
+  "code": "VERSION_CONFLICT",
+  "message": "Resource was modified by another user",
+  "details": { "currentVersion": 8 },
+  "requestId": "0193..."
+}
+```
+
+分页响应 `data`：`{ "items": [], "total": 0, "page": 1, "size": 20 }`。分页参数：`page`（从 1 开始）、`size`（默认 20，最大 100）。
+
+管理面专用错误码：`VERSION_CONFLICT`（409）、`RESOURCE_NOT_FOUND`（404）、`RESOURCE_IN_USE`（409，如删除仍被引用的模型）、`VALIDATION_FAILED`（422，带 `details.fields`）。
+
+### 5.3 资源与端点概览
+
+| 资源 | 端点 | 说明 |
+| :--- | :--- | :--- |
+| 认证 | `POST /auth/login`、`POST /auth/logout`、`GET /auth/me` | 会话管理 |
+| 租户 | `GET/POST /tenants`、`GET/PUT /tenants/{id}`、`GET /tenants/{id}/balance`、`POST /tenants/{id}/quota-adjustments`、`GET /tenants/{id}/quota-adjustments` | 租户与额度（充值/扣减留痕） |
+| Virtual Key | `GET/POST /virtual-keys`、`GET/PUT/DELETE /virtual-keys/{id}` | 创建时响应包含一次性明文 `plainKey` |
+| 分类/端点 | `GET/POST /categories`、`GET/POST /endpoints`、`PUT/DELETE /endpoints/{id}` | 四层模型第一、二层 |
+| 逻辑模型 | `GET/POST /logical-models`、`GET/PUT/DELETE /logical-models/{id}`、`PUT /logical-models/{id}/endpoints`、`PUT /logical-models/{id}/routing-order` | 路由策略、默认输出上限、语义缓存配置、端点绑定与优先级 |
+| 渠道 | `GET/POST /channels`、`GET/PUT/DELETE /channels/{id}`、`POST /channels/{id}/test` | API Key 只写不回显；连通性测试返回 TTFT 与状态 |
+| MCP Server | `GET/POST /mcp-servers`、`GET/PUT/DELETE /mcp-servers/{id}`、`POST /mcp-servers/{id}/test` | 工作区、传输协议、URL、命名空间前缀 |
+| MCP Tool ACL | `GET/PUT /mcp-tool-acls?keyId=...`、`PUT /mcp-tool-acls/batch` | 按 Key 配置工具允许/拒绝、QPS、参数规则 |
+| 护栏 | `GET/POST /guardrail/keywords`、`PUT/DELETE /guardrail/keywords/{id}`、`GET/PUT /guardrail/pii-rules` | 词库与 PII 规则 |
+| 语义缓存 | `GET /semantic-cache/stats`、`POST /semantic-cache/purge` | 统计与按租户/模型清理 |
+| 调用审计 | `GET /audit/usage`、`GET /audit/usage/{requestId}`、`GET /audit/usage/export` | 多维检索与详情、CSV 导出 |
+| MCP 审计 | `GET /audit/mcp`、`GET /audit/mcp/{id}` | 工具调用审计 |
+| 统计 | `GET /stats/overview`、`GET /stats/timeseries`、`GET /stats/channels-health` | 大盘数据 |
+| Playground | `POST /playground/chat`、`POST /playground/embeddings` | 后端代理调用数据面并返回 SSE/JSON |
+| 系统 | `GET /system/nodes`、`GET /system/config-version`、`POST /system/config-sync` | 节点与配置同步状态 |
+
+### 5.4 关键请求/响应示例
+
+**创建 Virtual Key**
+
+```http
+POST /admin/api/v1/virtual-keys
+Content-Type: application/json
+X-CSRF-Token: ...
+
+{
+  "tenantId": 12,
+  "name": "prod-agent",
+  "allowedModels": ["coding-fast", "chat-default"],
+  "rpmLimit": 600,
+  "tpmLimit": 200000,
+  "expiresAt": "2027-01-31T00:00:00Z"
+}
+```
+
+```json
+{
+  "code": "OK",
+  "message": "success",
+  "data": {
+    "id": 101,
+    "name": "prod-agent",
+    "keyPrefix": "{{VIRTUAL_KEY_PREFIX}}",
+    "plainKey": "{{VIRTUAL_KEY_RETURNED_ONCE}}",
+    "allowedModels": ["coding-fast", "chat-default"],
+    "rpmLimit": 600,
+    "tpmLimit": 200000,
+    "enabled": true,
+    "expiresAt": "2027-01-31T00:00:00Z"
+  },
+  "requestId": "0193..."
+}
+```
+
+> `plainKey` 仅在创建响应中出现一次，后续查询不返回。
+
+**渠道连通性测试**
+
+```http
+POST /admin/api/v1/channels/42/test
+```
+
+```json
+{
+  "code": "OK",
+  "message": "success",
+  "data": {
+    "reachable": true,
+    "statusCode": 200,
+    "ttftMs": 412,
+    "model": "gpt-4o-mini",
+    "probeText": "pong"
+  },
+  "requestId": "0193..."
+}
+```
+
+**租户额度调整**
+
+```http
+POST /admin/api/v1/tenants/12/quota-adjustments
+{
+  "amountMicros": 50000000,
+  "reason": "月度充值"
+}
+```
+
+该管理 API 尚未实现。按 ADR-0012，后续调整必须在 PostgreSQL 单事务中更新权威账户并追加稳定操作号的账务记录。同一操作号同参数返回已有结果，参数不同返回冲突。不能跨 Redis 与 PG 补偿后宣称原子完成。当前独立组件提供内部 `credit` 正额入账和 `resolve` 未知请求处置，均没有 HTTP 端点。内部 resolve 要求稳定操作号、操作者 UUID、动作、固定原因及证据摘要，支持确认用量结算或明确费用豁免，语义见 ADR-0013。组件不验证管理员身份或证据真实性，控制面接入时必须先完成授权与审批，不得直接绑定到公开请求体。管理角色、人工调账及负额调整仍待实现。
+
+FR-3.10 的内部只读对账组件支持单账户和最多 256 条的 UUID 游标分页，比较账户余额/冻结额与事件、未结请求总额，并提示 UNKNOWN 和过期请求。它只授予可信人工操作服务，当前没有 HTTP 查询、周期调度或告警端点，也不自动修复财务差异。
+
+---
+
+## 6. 兼容性与版本
+
+- 数据面路径与主流厂商 API 保持一致；网关不改变厂商请求/响应语义，只补充 `x-penstock-*` 头与错误 `code` 字段。
+- 管理 API 版本通过路径 `/admin/api/v1` 管理；破坏性变更升级为 `v2`，旧版本至少保留一个 minor 周期。
+- 协议映射规则变更必须同步更新契约测试与 `02-technical-design.md` §5.3。

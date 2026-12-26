@@ -1,27 +1,162 @@
 # Penstock
 
-**Penstock** 是一款基于 **Java 21 + Spring Boot 3.4+ + Spring WebFlux (Reactor Netty)** 构建的云原生 **AI & MCP 统一流量网关**。
+**云原生 AI & MCP 统一流量网关** — 基于 Java 21 + Spring Boot 4.2.1 + Spring WebFlux (Reactor Netty) 构建。
 
-项目面向高并发流式 AI 网关与 Agent 治理场景，提供异构大模型协议双向流式互转（OpenAI / Anthropic / Gemini）、四层智能路由与 TTFT 感知高可用、Redis Lua 分布式双维限流与两阶段预扣结算、MCP 统一聚合与 Tool ACL 治理、AC 自动机护栏及 `pgvector` 多租户语义缓存。
+Penstock 位于业务应用、AI Agent 与异构大模型（OpenAI / Anthropic / Gemini / DeepSeek 等）及下游 MCP Server 之间，提供协议双向流式互转、四层智能路由、TTFT 感知高可用、分布式双维限流与两阶段预扣结算、MCP 统一聚合与 Tool ACL 治理、Prompt 护栏及 `pgvector` 多租户语义缓存。
+
+> 当前处于 **MVP 开发阶段**。M0 已通过本地与远程验收，双协议文本编解码和有界转发已交付。默认只开放探针与指标，可显式启用未计费的开发调用入口。生产鉴权计费、完整路由治理和控制台尚未交付，以下能力表描述产品目标。
 
 ---
 
-## 核心文档
+## 核心能力
 
-- **多 Agent 协同开发规范**：[AGENT.md](./AGENT.md)
-- **功能需求规格说明书（PRD）**：[docs/01-functional-requirements.md](./docs/01-functional-requirements.md)
-- **技术方案设计文档**：[docs/02-technical-design.md](./docs/02-technical-design.md)
-- **管理控制台 UI/UX 设计规范**：[docs/03-ui-ux-design.md](./docs/03-ui-ux-design.md)
+| 能力域 | 说明 |
+| :--- | :--- |
+| 多协议统一接入 | OpenAI `/v1/chat/completions`、`/v1/embeddings`、`/v1/models`；Anthropic `/v1/messages`；Gemini `/v1beta/models/{model}:generateContent` / `:streamGenerateContent` |
+| 双向流式互转 | 任意入口协议 ↔ 任意上游厂商，支持 SSE、`tool_calls` / `function_calling`、多模态、思考链字段与 `usage` 映射 |
+| 四层路由与高可用 | `Category → Endpoint → Logical Model → Channel`，支持加权轮询 / 成本优先 / 延迟 EMA；TTFT 与 Chunk Idle 双超时、首字前跨厂商 Fallback、渠道级熔断 |
+| 鉴权、限流与计费 | Virtual Key（前缀 + 哈希）、Redis Lua 滑动窗口 RPM/TPM、两阶段 Reserve/Reconcile、账单事件缓冲与恢复（RPO/故障边界待 ADR 定稿） |
+| MCP 统一治理 | `/mcp/{workspace}` 聚合多个下游 MCP Server、命名空间前缀、`tools/list` ACL 过滤、`tools/call` 限流/规则拦截/审计 |
+| 护栏与语义缓存 | Aho-Corasick 敏感词、PII 脱敏与流式还原；租户/模型/上下文/参数严格隔离的 `pgvector` 语义缓存与 SSE 回放 |
+| 控制面与可观测 | 配置热更新（版本化 + Pub/Sub + 定期对账）、Prometheus 指标、OTel Trace、管理控制台 |
+
+---
+
+## 架构总览
+
+```mermaid
+flowchart LR
+    subgraph Clients["调用方"]
+        APP["业务应用 / AI Agent"]
+        SDK["OpenAI / Anthropic / Gemini SDK"]
+        CONSOLE["管理控制台 (penstock-ui)"]
+    end
+
+    subgraph Gateway["Penstock 网关节点 (penstock-bootstrap)"]
+        direction TB
+        DP["数据面<br/>Filter Pipeline · 协议编解码 · 路由 · Fallback<br/>MCP 代理 · 护栏 · 语义缓存"]
+        CP["控制面<br/>/admin/api/v1/** · 配置 CRUD · 热更新广播 · 统计聚合"]
+        LEDGER["异步账单写入器<br/>Redis Stream → PostgreSQL 批量落库"]
+    end
+
+    subgraph Infra["基础设施"]
+        REDIS[("Redis<br/>Lua 限流/额度 · Pub/Sub · Stream")]
+        PG[("PostgreSQL 16 + pgvector<br/>配置 · 账单 · 审计 · 语义缓存")]
+    end
+
+    subgraph Upstreams["上游"]
+        LLM["LLM Providers<br/>OpenAI · Anthropic · Gemini · DeepSeek"]
+        MCP["下游 MCP Servers<br/>Streamable HTTP / SSE"]
+    end
+
+    APP --> DP
+    SDK --> DP
+    CONSOLE --> CP
+    DP --> REDIS
+    DP --> PG
+    DP --> LLM
+    DP --> MCP
+    CP --> PG
+    CP --> REDIS
+    LEDGER --> PG
+```
+
+更完整的 C4 视图、请求生命周期与状态机见 [技术方案设计文档](./docs/02-technical-design.md)。
+
+---
+
+## 文档导航
+
+| 文档 | 内容 | 主要读者 |
+| :--- | :--- | :--- |
+| [docs/README.md](./docs/README.md) | 文档索引、阅读路径与维护约定 | 所有人 |
+| [AGENT.md](./AGENT.md) | 多 Agent 协同规范、模块边界、编码红线、质量门禁 | AI Coding Agent / 协作者 |
+| [01 功能需求规格说明书 (PRD)](./docs/01-functional-requirements.md) | 需求编号、验收标准、非目标与指标定义 | 产品 / 研发 / 测试 |
+| [02 技术方案设计](./docs/02-technical-design.md) | 架构视图、请求生命周期、协议/路由/治理/MCP 设计、故障矩阵 | 后端 / 架构 |
+| [03 管理控制台 UI/UX 设计](./docs/03-ui-ux-design.md) | 信息架构、页面交互、设计令牌、状态与可访问性规范 | 前端 / 设计 |
+| [04 API 设计规范](./docs/04-api-design.md) | 数据面端点、错误码与协议错误格式、SSE 约定、管理 API | 后端 / 前端 / 接入方 |
+| [05 数据模型与 Redis 键空间](./docs/05-data-model.md) | PostgreSQL 表结构、索引/分区、Redis Key 与 Lua 设计 | 后端 / DBA |
+| [06 部署与运维手册](./docs/06-deployment-operations.md) | 本地编排、配置参考、优雅停机、SLO 与运维 Runbook | SRE / 运维 |
+| [07 测试策略](./docs/07-testing-strategy.md) | 测试金字塔、泄漏/压测/混沌方案、CI 门禁 | QA / 后端 |
+| [08 同类项目参考](./docs/08-reference-projects.md) | 高 Star 网关项目的借鉴边界与已采纳改进 | 架构 / 研发 |
+| [术语表](./docs/GLOSSARY.md) | 统一术语与缩写 | 所有人 |
+| [架构决策记录 (ADR)](./docs/adr/README.md) | 关键选型的背景、决策与取舍 | 架构 / 评审 |
 
 ---
 
 ## 模块规划
 
-- `penstock-common`：Canonical IR、SPI 接口、统一错误码与公共 DTO
-- `penstock-protocol`：OpenAI / Anthropic / Gemini 协议编解码与增量 SSE 状态机
-- `penstock-core`：响应式 Filter Pipeline、四层路由引擎、负载均衡与 TTFT Fallback
-- `penstock-governance`：Virtual Key 鉴权、Redis Lua RPM/TPM 限流、两阶段预扣结算、护栏与语义缓存
-- `penstock-mcp`：MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计
-- `penstock-control`：控制面 REST API、配置热更新广播与统计聚合
-- `penstock-bootstrap`：Spring Boot 启动入口、自动装配与可观测性暴露
-- `penstock-ui`：Vue 3 + TypeScript 管理控制台
+| 模块 | 职责 | 状态 |
+| :--- | :--- | :--- |
+| `penstock-common` | Canonical IR、SPI 接口、统一错误码、公共 DTO（零框架依赖） | 已建立模块、错误码及首个文本 IR / 协议 SPI 契约，其他能力待实现 |
+| `penstock-protocol` | OpenAI / Anthropic / Gemini 编解码与增量 SSE 状态机 | OpenAI / Anthropic 文本编解码及 SSE 已实现，其他能力待实现 |
+| `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 有界文本转发、顺序 Fallback、超时/取消与受控开发入口已实现，完整治理待实现 |
+| `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 开发 Key、独立持久 Virtual Key 与 PostgreSQL 账务组件已实现，限流及生产 HTTP / 收费接入待实现 |
+| `penstock-mcp` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | 模块骨架 |
+| `penstock-control` | 控制面 REST API、配置热更新广播、统计聚合 | 模块骨架 |
+| `penstock-bootstrap` | Spring Boot 启动入口、自动装配、可观测性暴露、E2E 测试 | 启动入口、探针、指标与安全边界测试已加入 |
+| `penstock-ui` | Vue 3 + TypeScript 管理控制台 | 规划中 |
+
+编译期依赖规则：业务模块只允许依赖 `penstock-common`，模块间协作一律通过 `penstock-common` 中的 SPI 接口，由 `penstock-bootstrap` 在运行时装配（详见 `AGENT.md`）。
+
+---
+
+## 快速开始
+
+安装 JDK 21 即可构建和启动 M0。Maven Wrapper 首次运行需要联网下载已校验的 Maven 3.9.16 和构建依赖。
+
+```bash
+# 构建七个后端模块，运行测试、架构约束、覆盖率检查，生成 SBOM
+./mvnw clean verify
+
+# 启动打包后的 WebFlux 应用
+java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar
+
+# 在另一个终端检查服务
+curl http://127.0.0.1:9090/actuator/health/readiness
+curl http://127.0.0.1:9090/actuator/prometheus
+```
+
+Windows PowerShell 使用 `.\mvnw.cmd clean verify` 和 `curl.exe`。M0 不连接数据库、Redis 或真实模型服务，无需提供业务密钥。
+
+业务监听默认为 `127.0.0.1:8080`，独立管理监听默认为 `127.0.0.1:9090`。默认仅公开健康探针和管理端口的 Prometheus，业务调用仍被拒绝。显式开发模式支持 `/v1/models`、`/v1/chat/completions` 与 `/v1/messages`，不启用生产账务，配置与限制见 [运维手册 §3.6](./docs/06-deployment-operations.md#36-显式启用未计费开发网关)。
+
+```bash
+# 无需真实 Key，启动最终 JAR 和本地模拟上游，验证八种文本/SSE 组合后自动退出
+python -I scripts/smoke_gateway.py
+```
+
+持久账务是独立组件，尚未接入收费入口。当前验证范围、真实 PostgreSQL 测试命令和故障边界见 [MVP 增量交付](./docs/10-mvp-progress.md)。
+
+`penstock-ui` 尚未创建，控制台属于 M1。可选依赖服务的启动方式、安全边界与工程进度见 [部署手册](./docs/06-deployment-operations.md) 和 [M0 工程说明](./docs/09-development-baseline.md)。
+
+---
+
+## 设计原则
+
+1. **契约先行**：Canonical IR 与 SPI 由 `penstock-common` 统一定义，变更必须评审并同步文档。
+2. **数据面零阻塞**：EventLoop 上禁止同步 DB、`.block()`、`Thread.sleep`、阻塞锁与同步文件 IO。
+3. **提交点不可逆**：一旦向客户端发出首个内容字节，绝不重试，只做断流结算与错误收敛。
+4. **额度与账单可审计**：预扣与结算幂等化；账单事件进入持久化缓冲并批量落库，具体故障恢复保证见账务 ADR。
+5. **故障显式化**：每一种依赖故障都有明确的降级策略、错误码与可观测信号，不静默失败。
+6. **安全默认**：最小权限、密钥不落明文、日志不记正文与密钥、默认拒绝 MCP 工具。
+
+---
+
+## 路线图
+
+按可验收的端到端能力交付，详细 MVP 范围见 [功能需求 §1.4](./docs/01-functional-requirements.md#14-交付分层与-mvp-边界)。
+
+- [x] 需求、架构、UI/UX 基线文档
+- [x] M0：工程脚手架、32 项测试、打包 HTTP 冒烟及 Linux / Windows / 密钥 / 漏洞扫描远程验收通过
+- [ ] MVP：OpenAI 兼容主链路 + 一个第二协议、有限上游适配、路由/Fallback、Key/限流/计量、管理 API、核心观测与流式故障测试
+- [ ] M1：更多协议与渠道、配置版本发布/回滚、控制台
+- [ ] M2：MCP、PII 护栏、语义缓存和高级路由（如确认有产品优先级）
+- [ ] 生产化：基准压测、账务故障演练、SLO 和发布演练
+
+---
+
+## 参与贡献
+
+- 开发规范与提交约定见 [AGENT.md](./AGENT.md)。
+- 文档变更需与代码变更同 PR 提交；架构级决策需新增 ADR。
