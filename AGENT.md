@@ -8,8 +8,9 @@
 
 - **项目名称**：Penstock（云原生 Java AI & MCP 统一流量网关）
 - **核心技术栈**：
-  - 后端数据面 & 控制面：Java 21 + Spring Boot 4.2+ + Spring WebFlux (Reactor Netty) + Caffeine + Redis (Lua / PubSub / Stream) + PostgreSQL 16 (`pgvector`) + Flyway + Resilience4j + JTokkit + Micrometer/OTel
-  - 管理控制台前端：Vue 3 + TypeScript + Vite + Tailwind CSS / Naive UI（或 ECharts）
+  - 后端数据面 & 控制面：Java 21 + Spring Boot 4.x + Spring WebFlux (Reactor Netty) + Caffeine + Redis (Lua / PubSub / Stream) + PostgreSQL 16 (`pgvector`) + Flyway + Resilience4j + JTokkit + Micrometer/OTel
+  - 管理控制台前端：Vue 3 + TypeScript + Vite + Vue Router + Pinia；UI 组件库在首个前端增量中从 Naive UI / Element Plus 选定其一，图表使用 ECharts
+  - API 契约：REST + OpenAPI 3；前端 API 类型从 OpenAPI 生成，不重复维护手写契约
 - **工程基线**：JDK 21、Maven 3.9+（使用 Maven Wrapper）、Node.js 20+ / npm、Docker（本地依赖服务）
 - **文档索引**：
   - 文档中心：`docs/README.md`
@@ -22,6 +23,7 @@
   - 测试策略：`docs/07-testing-strategy.md`
   - 架构决策：`docs/adr/`
   - 同类项目参考：`docs/08-reference-projects.md`
+  - Java 全栈开发路线与验收清单：`docs/11-fullstack-development-roadmap.md`
 
 ---
 
@@ -48,10 +50,13 @@
 
 ---
 
-## 3. MVP 范围与开发顺序
+## 3. 当前阶段与开发顺序
 
-- 当前项目进入 M0 工程阶段，落地范围见 `docs/09-development-baseline.md`。开发任务必须落在 `docs/01-functional-requirements.md` §1.4 所定义的交付阶段，并在 PR/任务说明中标注对应阶段与 FR 编号。
-- 优先完成一条纵向端到端链路：协议入口 → 鉴权/路由 → 上游调用 → 流式转发 → 计量/结算 → 可观测与管理。不要为了“预留扩展”先实现未进入当前阶段的抽象层或插件运行时。
+- M0 工程基线和多个 MVP 内部组件已交付，但完整 MVP 主链路、管理 API 与控制台仍未完成。精确状态以 `docs/10-mvp-progress.md`、模块源码和已验证测试为准，不能把规划功能写成已交付能力。
+- 新开发任务先对照 `docs/11-fullstack-development-roadmap.md` 选定阶段，并标注阶段、对应 FR、非目标和验收条件。全栈目标是在保留网关定位的基础上补齐控制台、管理 API、端到端用户旅程和可复现演示。
+- 优先交付可独立验收的纵向链路：HTTP 入口 → 身份/租户授权 → 路由与上游调用 → 计量/结算 → 管理查询与审计 → 前端展示。MVP 收费链路必须遵守对应 ADR，不能把独立组件视为已经接入。
+- UI 使用 Vue 3 + TypeScript + Vite。管理 API 以 OpenAPI 契约为准，前端生成类型；关键权限和租户隔离始终在服务端实施。
+- 不为简历关键词引入未解决架构负担。阶段外协议、MCP、PII、语义缓存、微服务拆分或额外中间件需有明确产品目标、故障边界与验收依据。
 - 协议和渠道接入按能力逐项交付。实现者必须更新 `CapabilityProfile`、映射/降级表和契约测试，不得仅因 HTTP 请求成功就标记协议兼容。
 - 新增功能前先写清故障行为、资源上限、权限边界和验收测试。未决账务 RPO、配置发布原子性或协议语义问题不得由实现者静默拍板，应新增/更新 Proposed ADR 并在交付说明中列出。
 
@@ -177,6 +182,6 @@ cd penstock-ui && npm run build && npx vue-tsc --noEmit
 ## 8. 文档与变更同步
 
 - 新增 API 端点或修改请求/响应结构时，同步更新 `docs/04-api-design.md`、控制面 OpenAPI 注解及 `docs/02-technical-design.md` 对应章节。
-- 新增管理页面或交互变更时，同步更新 `docs/03-ui-ux-design.md`。
+- 新增管理页面或交互变更时，同步更新 `docs/03-ui-ux-design.md`，并在 `docs/11-fullstack-development-roadmap.md` 更新阶段状态或验收结果（如路线有变化）。
 - 新增表/Redis Key/Lua 脚本时，同步更新 `docs/05-data-model.md` 并提交 Flyway 迁移。
 - 修改默认超时/限额/阈值时，同步更新 `docs/06-deployment-operations.md` §3。

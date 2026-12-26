@@ -18,13 +18,14 @@
 | 08 | [同类项目参考与借鉴记录](./08-reference-projects.md) | Draft v0.1 | LiteLLM、Kong、Bifrost、Higress、Envoy Gateway 的参考边界与已采纳改进 |
 | 09 | [M0 工程说明](./09-development-baseline.md) | 本地与远程基线已验证 | M0 交付范围与历史验收 |
 | 10 | [MVP 增量交付](./10-mvp-progress.md) | 开发中 | 文本链路、独立持久账务、当前测试和未交付边界 |
+| 11 | [Java 全栈开发路线](./11-fullstack-development-roadmap.md) | Draft v0.1 | 全栈技术基线、阶段路线、验收点与作品集呈现 |
 | — | [术语表](./GLOSSARY.md) | 生效 | 中英文术语与缩写统一口径 |
 | ADR | [架构决策记录](./adr/README.md) | 生效 | 关键选型的背景、决策、后果与替代方案 |
 
 ## 2. 推荐阅读路径
 
-- **首次了解项目**：`README.md` → `01-functional-requirements.md` §1.4（MVP 边界）→ `02-technical-design.md` §1–§3 → 对应 ADR
-- **后端开发**：`AGENT.md` → `02-technical-design.md` → 对应领域章节 → `05-data-model.md` → `07-testing-strategy.md`
+- **首次了解项目**：`README.md` → `11-fullstack-development-roadmap.md` → `01-functional-requirements.md` §1.4（阶段边界）→ `02-technical-design.md` §1–§3 → 对应 ADR
+- **后端开发**：`AGENT.md` → `11-fullstack-development-roadmap.md` 对应阶段 → `02-technical-design.md` → `05-data-model.md` → `07-testing-strategy.md`
 - **协议/网关核心开发**：`02-technical-design.md` §3–§6 → `04-api-design.md` §1–§4
 - **治理/MCP 开发**：`02-technical-design.md` §7–§9 → `05-data-model.md` §2–§3
 - **前端开发**：`03-ui-ux-design.md` → `04-api-design.md` §5

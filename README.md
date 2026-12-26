@@ -79,6 +79,9 @@ flowchart LR
 | [06 部署与运维手册](./docs/06-deployment-operations.md) | 本地编排、配置参考、优雅停机、SLO 与运维 Runbook | SRE / 运维 |
 | [07 测试策略](./docs/07-testing-strategy.md) | 测试金字塔、泄漏/压测/混沌方案、CI 门禁 | QA / 后端 |
 | [08 同类项目参考](./docs/08-reference-projects.md) | 高 Star 网关项目的借鉴边界与已采纳改进 | 架构 / 研发 |
+| [09 M0 工程说明](./docs/09-development-baseline.md) | M0 交付范围与历史验收记录 | 后端 / QA |
+| [10 MVP 增量交付](./docs/10-mvp-progress.md) | 当前 MVP 增量、验证结果与未交付边界 | 后端 / QA |
+| [11 Java 全栈开发路线](./docs/11-fullstack-development-roadmap.md) | 全栈技术基线、阶段路线、验收点与作品集呈现 | 全体开发者 |
 | [术语表](./docs/GLOSSARY.md) | 统一术语与缩写 | 所有人 |
 | [架构决策记录 (ADR)](./docs/adr/README.md) | 关键选型的背景、决策与取舍 | 架构 / 评审 |
 
@@ -149,10 +152,14 @@ python -I scripts/smoke_gateway.py
 
 - [x] 需求、架构、UI/UX 基线文档
 - [x] M0：工程脚手架、32 项测试、打包 HTTP 冒烟及 Linux / Windows / 密钥 / 漏洞扫描远程验收通过
-- [ ] MVP：OpenAI 兼容主链路 + 一个第二协议、有限上游适配、路由/Fallback、Key/限流/计量、管理 API、核心观测与流式故障测试
-- [ ] M1：更多协议与渠道、配置版本发布/回滚、控制台
-- [ ] M2：MCP、PII 护栏、语义缓存和高级路由（如确认有产品优先级）
+- [ ] MVP 收尾：把已交付的协议、持久账务、Virtual Key 和限流组件逐步接入经过授权与验证的 HTTP 调用主链路，完成真实存储集成和故障路径验收
+- [ ] 全栈首条闭环：Vue 3 + TypeScript 管理控制台、OpenAPI 类型生成、管理 API、Virtual Key/渠道管理、Playground 与调用审计
+- [ ] 工程化演示：无真实模型密钥的本地模拟上游、可复现启动流程、前后端 CI、可观测性与部署/恢复说明
+- [ ] M1：配置版本发布/回滚、更多协议与渠道、控制台扩展
+- [ ] M2：MCP、PII 护栏、语义缓存和高级路由（按产品优先级）
 - [ ] 生产化：基准压测、账务故障演练、SLO 和发布演练
+
+完整阶段和验收条件见 [Java 全栈开发路线](./docs/11-fullstack-development-roadmap.md)。
 
 ---
 
