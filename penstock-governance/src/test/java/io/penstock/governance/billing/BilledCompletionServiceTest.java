@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import io.penstock.common.chat.*;
 import io.penstock.common.error.*;
 import io.penstock.governance.identity.*;
+import io.penstock.governance.ratelimit.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.r2dbc.core.DatabaseClient;
@@ -26,6 +27,8 @@ import reactor.test.StepVerifier;
 class BilledCompletionServiceTest {
     private final UUID tenant=UUID.randomUUID(), key=UUID.randomUUID(), requestId=UUID.randomUUID();
     private final PostgresVirtualKeyService keys=mock(PostgresVirtualKeyService.class);
+    private final KeyRatePolicies policies = new KeyRatePolicies(List.of(new KeyRatePolicies.Policy(tenant, key, 5, 120)));
+    private final RedisRateLimiter limiter = mock(RedisRateLimiter.class);
     private final PostgresBillingLedger ledger=mock(PostgresBillingLedger.class);
     private final DatabaseClient database=mock(DatabaseClient.class);
     private final DatabaseClient.GenericExecuteSpec query=mock(DatabaseClient.GenericExecuteSpec.class,RETURNS_SELF);
@@ -36,6 +39,8 @@ class BilledCompletionServiceTest {
 
     @BeforeEach void configure() {
         when(keys.authenticate(any(),any(),any())).thenReturn(Mono.just(new VirtualKeyIdentity(tenant,key,List.of("model"),List.of(Protocol.OPENAI),1)));
+        when(limiter.checkRpm(tenant, key, 5)).thenReturn(Mono.just(new RateLimitDecision(true, 0)));
+        when(limiter.reserveTpm(tenant, key, 120, 30)).thenReturn(Mono.just(new RateLimitDecision(true, 0)));
         when(database.sql(anyString())).thenReturn(query);
         when(query.fetch()).thenReturn(rows);
         when(rows.one()).thenReturn(Mono.just(Map.of("ok",true)));
@@ -49,10 +54,10 @@ class BilledCompletionServiceTest {
                 state==BillingReservation.State.SETTLED ? 8L : null);
     }
     private CompletionBillingRoute route(ChatCompletionAttempt attempt) {
-        return new CompletionBillingRoute("model","channel","price-v1",10,20,1_000_000,1_000_000,attempt);
+        return new CompletionBillingRoute("model","channel","price-v1",10,20,1_000_000L,1_000_000L,attempt);
     }
     private BilledCompletionService service(Mono<ChatResponse> result) {
-        return new BilledCompletionService(database,keys,ledger,List.of(route(value -> {
+        return new BilledCompletionService(database,keys,ledger,policies,limiter,List.of(route(value -> {
             calls.incrementAndGet(); return JdkFlowAdapter.publisherToFlowPublisher(result);
         })),Duration.ofSeconds(2));
     }
@@ -61,9 +66,85 @@ class BilledCompletionServiceTest {
         assertThat(((GatewayException)error).code()).isEqualTo(code);
     }
 
+    @Test void policySnapshotIsBoundedImmutableAndScopedByBothIds() {
+        var entry = new KeyRatePolicies.Policy(tenant, key, 0, RedisRateLimiter.MAX_LIMIT);
+        var entries = new java.util.ArrayList<>(List.of(entry));
+        var snapshot = new KeyRatePolicies(entries);
+        entries.clear();
+        assertThat(snapshot.require(tenant, key)).isEqualTo(entry);
+        assertThat(entry.toString()).doesNotContain(tenant.toString(), key.toString());
+        assertThatThrownBy(() -> snapshot.require(UUID.randomUUID(), key)).isInstanceOf(GatewayException.class);
+        assertThatThrownBy(() -> snapshot.require(tenant, UUID.randomUUID())).isInstanceOf(GatewayException.class);
+        assertThatThrownBy(() -> new KeyRatePolicies(List.of(entry, entry))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new KeyRatePolicies(java.util.Collections.nCopies(KeyRatePolicies.MAX_ENTRIES + 1, entry)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Too many");
+        for (long invalid : new long[]{-1, RedisRateLimiter.MAX_LIMIT + 1}) {
+            assertThatThrownBy(() -> new KeyRatePolicies.Policy(tenant, key, invalid, 1)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new KeyRatePolicies.Policy(tenant, key, 1, invalid)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test void policyReadFailureAndMissingPolicyFailBeforeRedis() {
+        var broken = mock(KeyRatePolicies.class);
+        when(broken.require(tenant, key)).thenThrow(new IllegalStateException("test-private-diagnostic"));
+        for (var snapshot : List.of(broken, new KeyRatePolicies(List.of()))) {
+            try (var service = new BilledCompletionService(database, keys, ledger, snapshot, limiter,
+                    List.of(route(mock(ChatCompletionAttempt.class))), Duration.ofSeconds(2))) {
+                StepVerifier.create(service.complete("test-key", Protocol.OPENAI, requestId, request))
+                        .expectErrorSatisfies(error -> code(error, GatewayErrorCode.DEPENDENCY_UNAVAILABLE)).verify();
+            }
+        }
+        verifyNoInteractions(limiter, database, ledger);
+    }
+
+    @Test void rpmRejectionPrecedesRouteLookupAndTpmRejectionPrecedesAllBilling() {
+        when(limiter.checkRpm(tenant, key, 5)).thenReturn(Mono.just(new RateLimitDecision(false, 7)),
+                Mono.just(new RateLimitDecision(true, 0)));
+        when(limiter.reserveTpm(tenant, key, 120, 30)).thenReturn(Mono.just(new RateLimitDecision(false, 5)));
+        try (var service = service(Mono.just(response))) {
+            var missing = new ChatRequest("missing", request.messages(), false, true, 20, null, null, List.of());
+            StepVerifier.create(service.complete("test-key", Protocol.OPENAI, requestId, missing))
+                    .expectErrorSatisfies(error -> code(error, GatewayErrorCode.RPM_LIMIT_EXCEEDED)).verify();
+            StepVerifier.create(service.complete("test-key", Protocol.OPENAI, requestId, request))
+                    .expectErrorSatisfies(error -> code(error, GatewayErrorCode.TPM_LIMIT_EXCEEDED)).verify();
+            verify(limiter).reserveTpm(tenant, key, 120, 30);
+            verifyNoInteractions(database, ledger);
+            assertThat(calls).hasValue(0);
+        }
+    }
+
+    @Test void emptyOrFailedTokenAdmissionNeverStartsBillingOrRetries() {
+        when(limiter.reserveTpm(tenant, key, 120, 30)).thenReturn(Mono.empty(),
+                Mono.error(new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE)));
+        try (var service = service(Mono.just(response))) {
+            var operation = service.complete("test-key", Protocol.OPENAI, requestId, request);
+            for (int i = 0; i < 2; i++) {
+                StepVerifier.create(operation).expectErrorSatisfies(error -> code(error, GatewayErrorCode.DEPENDENCY_UNAVAILABLE)).verify();
+            }
+            verify(limiter, times(2)).reserveTpm(tenant, key, 120, 30);
+            verifyNoInteractions(database, ledger);
+            assertThat(calls).hasValue(0);
+        }
+    }
+
+    @Test void absentPricesCannotBecomeZero() {
+        var attempt = mock(ChatCompletionAttempt.class);
+        assertThatThrownBy(() -> new CompletionBillingRoute("model", "channel", "v1", 10, 20, null, 0L, attempt))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CompletionBillingRoute("model", "channel", "v1", 10, 20, 0L, null, attempt))
+                .isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(attempt, limiter, database);
+    }
+
     @Test void emitsResponseOnlyAfterEvidenceAndSettlement() {
         try(var service=service(Mono.just(response))) {
             StepVerifier.create(service.complete("test-key",Protocol.OPENAI,requestId,request)).expectNext(response).verifyComplete();
+            var order = inOrder(keys, limiter, database);
+            order.verify(keys).authenticate("test-key", Protocol.OPENAI, "model");
+            order.verify(limiter).checkRpm(tenant, key, 5);
+            order.verify(limiter).reserveTpm(tenant, key, 120, 30);
+            order.verify(database).sql(contains("prepare_invocation"));
+            verifyNoMoreInteractions(keys, limiter);
             verify(ledger).checkpoint(tenant,requestId,1,5,3,true);
             verify(ledger).settle(tenant,requestId);
             assertThat(calls).hasValue(1);
@@ -89,7 +170,7 @@ class BilledCompletionServiceTest {
                             context.put(org.springframework.transaction.reactive.TransactionContext.class,
                                     mock(org.springframework.transaction.reactive.TransactionContext.class))))
                     .expectErrorSatisfies(error -> code(error,GatewayErrorCode.DEPENDENCY_UNAVAILABLE)).verify();
-            verifyNoInteractions(database);
+            verifyNoInteractions(keys, limiter, database);
             assertThat(calls).hasValue(0);
         }
     }
@@ -104,10 +185,12 @@ class BilledCompletionServiceTest {
                 throw new GatewayException(GatewayErrorCode.UNSUPPORTED_CONVERSION);
             }
         };
-        try(var service = new BilledCompletionService(database,keys,ledger,List.of(route(attempt)),Duration.ofSeconds(2))) {
+        try(var service = new BilledCompletionService(database,keys,ledger,policies,limiter,List.of(route(attempt)),Duration.ofSeconds(2))) {
             StepVerifier.create(service.complete("test-key",Protocol.OPENAI,requestId,request))
                     .expectErrorSatisfies(error -> code(error,GatewayErrorCode.UNSUPPORTED_CONVERSION)).verify();
             assertThat(calls).hasValue(0);
+            verify(limiter).checkRpm(tenant, key, 5);
+            verifyNoMoreInteractions(limiter);
             verifyNoInteractions(database);
         }
     }
@@ -117,6 +200,7 @@ class BilledCompletionServiceTest {
         try(var service=service(Mono.just(response))) {
             StepVerifier.create(service.complete("test-key",Protocol.OPENAI,requestId,request))
                     .expectErrorSatisfies(error -> code(error,GatewayErrorCode.KEY_DISABLED)).verify();
+            verifyNoInteractions(limiter, database);
             assertThat(calls).hasValue(0);
         }
         configure();
@@ -209,21 +293,21 @@ class BilledCompletionServiceTest {
     @Test void routeAndServiceConfigurationIsValidated() {
         ChatCompletionAttempt attempt=value -> JdkFlowAdapter.publisherToFlowPublisher(Mono.just(response));
         for(var timeout:List.of(Duration.ZERO,Duration.ofSeconds(-1),Duration.ofSeconds(301))) {
-            assertThatThrownBy(() -> new BilledCompletionService(database,keys,ledger,List.of(route(attempt)),timeout))
+            assertThatThrownBy(() -> new BilledCompletionService(database,keys,ledger,policies,limiter,List.of(route(attempt)),timeout))
                     .isInstanceOf(IllegalArgumentException.class);
         }
-        assertThatThrownBy(() -> new BilledCompletionService(database,keys,ledger,List.of(),Duration.ofSeconds(1)))
+        assertThatThrownBy(() -> new BilledCompletionService(database,keys,ledger,policies,limiter,List.of(),Duration.ofSeconds(1)))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new BilledCompletionService(database,keys,ledger,List.of(route(attempt),route(attempt)),Duration.ofSeconds(1)))
+        assertThatThrownBy(() -> new BilledCompletionService(database,keys,ledger,policies,limiter,List.of(route(attempt),route(attempt)),Duration.ofSeconds(1)))
                 .isInstanceOf(IllegalArgumentException.class);
         for(var values:List.of(new long[]{-1,1,0,0},new long[]{1000001,1,0,0},new long[]{0,0,0,0},
                 new long[]{0,1000001,0,0},new long[]{0,1,-1,0},new long[]{0,1,0,-1})) {
             assertThatThrownBy(() -> new CompletionBillingRoute("model","channel","v1",values[0],(int)values[1],values[2],values[3],attempt))
                     .isInstanceOf(IllegalArgumentException.class);
         }
-        assertThatThrownBy(() -> new CompletionBillingRoute(" ","channel","v1",1,1,0,0,attempt)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new CompletionBillingRoute("model","bad channel","v1",1,1,0,0,attempt)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new CompletionBillingRoute("model","channel","bad price",1,1,0,0,attempt)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CompletionBillingRoute(" ","channel","v1",1,1,0L,0L,attempt)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CompletionBillingRoute("model","bad channel","v1",1,1,0L,0L,attempt)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CompletionBillingRoute("model","channel","bad price",1,1,0L,0L,attempt)).isInstanceOf(IllegalArgumentException.class);
         assertThat(route(attempt).toString()).doesNotContain("model","channel");
     }
 }

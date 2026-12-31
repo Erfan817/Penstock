@@ -16,6 +16,10 @@ import io.penstock.common.chat.Protocol;
 import io.penstock.common.error.GatewayErrorCode;
 import io.penstock.common.error.GatewayException;
 import io.penstock.governance.identity.PostgresVirtualKeyService;
+import io.penstock.governance.identity.VirtualKeyIdentity;
+import io.penstock.governance.ratelimit.KeyRatePolicies;
+import io.penstock.governance.ratelimit.RateLimitDecision;
+import io.penstock.governance.ratelimit.RedisRateLimiter;
 import io.r2dbc.spi.ConnectionFactory;
 import org.jspecify.annotations.Nullable;
 import org.springframework.r2dbc.core.DatabaseClient;
@@ -33,15 +37,21 @@ public final class BilledCompletionService implements AutoCloseable {
     private final Map<String, CompletionBillingRoute> routes;
     private final Duration invocationTimeout;
     private final int leaseSeconds;
-    private final Scheduler fingerprints = Schedulers.newBoundedElastic(2, 32, "penstock-billing-fingerprint");
+    private final KeyRatePolicies policies;
+    private final RedisRateLimiter limiter;
+    private final Scheduler fingerprints;
 
+    /** The caller retains ownership of the Redis connection. */
     public BilledCompletionService(ConnectionFactory connections, PostgresVirtualKeyService keys,
-            PostgresBillingLedger ledger, List<CompletionBillingRoute> routes, Duration invocationTimeout) {
-        this(DatabaseClient.create(Objects.requireNonNull(connections)), keys, ledger, routes, invocationTimeout);
+            PostgresBillingLedger ledger, KeyRatePolicies policies, RedisRateLimiter limiter,
+            List<CompletionBillingRoute> routes, Duration invocationTimeout) {
+        this(DatabaseClient.create(Objects.requireNonNull(connections)), keys, ledger, policies, limiter, routes, invocationTimeout);
     }
 
     BilledCompletionService(DatabaseClient database, PostgresVirtualKeyService keys, PostgresBillingLedger ledger,
-            List<CompletionBillingRoute> routes, Duration invocationTimeout) {
+            KeyRatePolicies policies, RedisRateLimiter limiter, List<CompletionBillingRoute> routes, Duration invocationTimeout) {
+        this.policies = Objects.requireNonNull(policies);
+        this.limiter = Objects.requireNonNull(limiter);
         this.keys = Objects.requireNonNull(keys);
         this.ledger = Objects.requireNonNull(ledger);
         if (invocationTimeout.isNegative() || invocationTimeout.isZero()
@@ -57,37 +67,61 @@ public final class BilledCompletionService implements AutoCloseable {
         }
         this.routes = Map.copyOf(map);
         this.database = Objects.requireNonNull(database);
+        fingerprints = Schedulers.newBoundedElastic(2, 32, "penstock-billing-fingerprint");
     }
 
     /** The server supplies a stable request UUID. Replays fail closed and never call the provider again.
      * An ambient R2DBC transaction is rejected so dispatch durability cannot depend on a caller's transaction.
      */
     public Mono<ChatResponse> complete(@Nullable String plaintextKey, Protocol protocol, UUID requestId, ChatRequest request) {
-        return Mono.defer(() -> rejectAmbientTransaction().then(Mono.defer(() -> {
+        return rejectAmbientTransaction().then(Mono.defer(() -> {
             if (request.stream()) { return Mono.error(new GatewayException(GatewayErrorCode.UNSUPPORTED_CONVERSION)); }
-            var route = routes.get(request.model());
             return keys.authenticate(plaintextKey, protocol, request.model()).flatMap(identity -> {
-                if (route == null) { return Mono.error(new GatewayException(GatewayErrorCode.MODEL_NOT_FOUND)); }
-                if (request.maxTokens() > route.maxOutputTokens()) {
-                    return Mono.error(new GatewayException(GatewayErrorCode.INVALID_REQUEST));
-                }
-                var owner = UUID.randomUUID();
-                return Mono.fromCallable(() -> fingerprint(request, protocol)).subscribeOn(fingerprints)
-                        .flatMap(digest -> Mono.fromRunnable(() -> route.attempt().validate(request))
-                                .then(Mono.usingWhen(Mono.just(owner),
-                                ignored -> prepare(identity.tenantId(), requestId, owner, identity.keyId(), identity.version(),
-                                        protocol, request, route, digest)
-                                        .then(dispatch(identity.tenantId(), requestId, owner))
-                                        .then(Mono.defer(() -> JdkFlowAdapter.flowPublisherToFlux(route.attempt().complete(request))
-                                                .single().timeout(invocationTimeout)))
-                                        .flatMap(response -> persistAndSettle(identity.tenantId(), requestId, request, route, response)),
-                                ignored -> Mono.empty(),
-                                (ignored, failure) -> abort(identity.tenantId(), requestId, owner)
-                                        .onErrorResume(cleanup -> Mono.empty()),
-                                ignored -> abort(identity.tenantId(), requestId, owner)
-                                        .onErrorResume(cleanup -> Mono.empty()))));
+                var policy = policies.require(identity.tenantId(), identity.keyId());
+                return admit(limiter.checkRpm(identity.tenantId(), identity.keyId(), policy.rpm()),
+                        GatewayErrorCode.RPM_LIMIT_EXCEEDED)
+                        .then(Mono.defer(() -> validateAndReserve(identity, policy, protocol, requestId, request)));
             });
-        }))).onErrorMap(BilledCompletionService::safe);
+        })).onErrorMap(BilledCompletionService::safe);
+    }
+
+    private static Mono<Void> admit(Mono<RateLimitDecision> decision, GatewayErrorCode rejected) {
+        return decision.switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE)))
+                .flatMap(result -> result.allowed() ? Mono.empty() : Mono.error(new GatewayException(rejected)));
+    }
+
+    private Mono<ChatResponse> validateAndReserve(VirtualKeyIdentity identity, KeyRatePolicies.Policy policy,
+            Protocol protocol, UUID requestId, ChatRequest request) {
+        var route = routes.get(request.model());
+        if (route == null) { return Mono.error(new GatewayException(GatewayErrorCode.MODEL_NOT_FOUND)); }
+        if (request.maxTokens() > route.maxOutputTokens()) {
+            return Mono.error(new GatewayException(GatewayErrorCode.INVALID_REQUEST));
+        }
+        return Mono.fromCallable(() -> {
+            var digest = fingerprint(request, protocol);
+            route.attempt().validate(request);
+            return digest;
+        }).subscribeOn(fingerprints).flatMap(digest -> {
+            long tokens = route.inputTokenLimit() + request.maxTokens();
+            return admit(limiter.reserveTpm(identity.tenantId(), identity.keyId(), policy.tpm(), tokens),
+                    GatewayErrorCode.TPM_LIMIT_EXCEEDED)
+                    .then(Mono.defer(() -> invoke(identity, protocol, requestId, request, route, digest)));
+        });
+    }
+
+    // Only admitted requests enter the owner-scoped transaction/cleanup sequence. No window refunds.
+    private Mono<ChatResponse> invoke(VirtualKeyIdentity identity, Protocol protocol, UUID requestId,
+            ChatRequest request, CompletionBillingRoute route, String digest) {
+        var tenant = identity.tenantId();
+        return Mono.usingWhen(Mono.just(UUID.randomUUID()),
+                owner -> prepare(tenant, requestId, owner, identity.keyId(), identity.version(), protocol, request, route, digest)
+                        .then(dispatch(tenant, requestId, owner))
+                        .then(Mono.defer(() -> JdkFlowAdapter.flowPublisherToFlux(route.attempt().complete(request))
+                                .single().timeout(invocationTimeout)))
+                        .flatMap(response -> persistAndSettle(tenant, requestId, request, route, response)),
+                owner -> Mono.empty(),
+                (owner, failure) -> abort(tenant, requestId, owner).onErrorResume(cleanup -> Mono.empty()),
+                owner -> abort(tenant, requestId, owner).onErrorResume(cleanup -> Mono.empty()));
     }
 
     private static Mono<Void> rejectAmbientTransaction() {

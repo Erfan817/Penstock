@@ -3,7 +3,7 @@
 > 状态：Draft · 版本：v0.3 · 更新：2026-12-31
 > 目标：用自动化测试守住需求（`01-functional-requirements.md`）、架构约束（`AGENT.md`）与性能红线（NFR）。
 >
-> 说明：截至 2026-12-26 的已实现与已验证范围以 `10-mvp-progress.md` 为准。本文未注明“已实现/已覆盖/已加入”的条目是后续测试计划，不代表测试已覆盖；与 ADR-0012 冲突的 Redis 账务、预扣 TTL 与 LedgerWriter 均为已废止的旧设计。
+> 说明：已实现与已验证范围以 `10-mvp-progress.md` 为准。本文未注明“已实现/已覆盖/已加入”的条目是后续测试计划，不代表测试已覆盖；与 ADR-0012 冲突的 Redis 账务、预扣 TTL 与 LedgerWriter 均为已废止的旧设计。
 
 ---
 
@@ -53,6 +53,8 @@ CI 同时使用 `scripts/smoke_gateway.py` 启动最终 JAR 与回环模拟上�
 Redis 限流组件以真实 Redis 7 验证并发 RPM / TPM 准入不超限、拒绝不计数、租户和 Key 隔离、Redis TIME、保守窗口、足量桶过期后的重试时间、TTL、非法/超大/未来状态不部分修改及断连拒绝。普通单元测试验证连接队列与重放约束、输入上限、响应格式、超时和取消，不依赖 Docker。`-Pratelimit-integration` 单独运行 Redis 集成，既有 `-Pbilling-integration` 包含全部 IT，可同时验证 PG 和 Redis。未完成 Redis Cluster、Sentinel 故障转移和生产规模性能验收。
 
 - 持久 Virtual Key 真实 PG 测试覆盖摘要存储、前缀定位、pepper 不匹配、空模型/协议白名单拒绝、过期/禁用、租户暂停/恢复、跨租户禁用拒绝、身份表权限及审计失败整笔回滚。普通单元测试检查无明文 SQL 绑定、诊断字符串脱敏、超时拒绝、数据库错误映射与创建唯一性。当前组件未接入 HTTP，不能视为生产端点权限已完成。
+- 内部非流式收费编排单测验证每次订阅仅鉴权一次，按 `(tenantId, keyId)` 查不可变快照，拒绝重复、越界、超量、缺失和读取失败。RPM 先于路由选择，编码不兼容不进入 TPM；单价缺失时路由不能构造，显式零价允许。请求模型不接受限额参数。
+- `-pl penstock-governance -am -Pbilling-integration clean verify` 在 `PostgresBillingLedgerIT` 中联合运行 PostgreSQL 16、Redis 7 和测试用回环传输，覆盖 §2.7 的本地拒绝、价格快照、按租户隔离同号请求和已派发 429。无匹配策略、Redis 断连、RPM 或 TPM 拒绝时均无预扣事件、无请求记录、无上游 POST；另核对 Redis 各维实际计数。
 - 内部非流式收费编排使用真实 PG 验证上游开始前已 DISPATCHED、响应返回前已结算、重复请求号只调用一次、并发重放不能清理在途所有者、取消后最终 UNKNOWN 且冻结额不变、缺失 usage 或上游错误不返回成功、余额不足不调用上游，以及预扣后禁用 Key 阻止 dispatch。取消测试等待数据库清理提交，不把上游取消通知等同于清理完成。该测试尚不包含收费 HTTP。
 - 收费编排的提交确认丢失测试在真实 PG 操作成功完成后于适配层注入失败，分别覆盖 prepare、dispatch、最终检查点和 settle。验证未收到成功响应时不重复调用上游，清理不可用后持久状态仍可恢复，并发 recover / abort / settle 只产生一次扣款和 SETTLE 事件。该注入不模拟 TCP 故障或数据库驱动收到部分协议消息的时序，不替代网络层故障验收。
 - 已废止旧 Redis 设计的 Lua Reserve：RPM/TPM/余额边界（恰好等于限额、超出 1 个、并发 100 请求仅 50 个成功）；不属于当前 PostgreSQL 权威账务。
@@ -94,7 +96,7 @@ Redis 限流组件以真实 Redis 7 验证并发 RPM / TPM 准入不超限、拒
 
 ### 2.7 中转站场景回归
 
-以下为[中转站对照](./08-reference-projects.md)衍生的测试计划。使用回环模拟上游分别统计 A、B 收到的 POST，用真实 Redis 和 PostgreSQL 核对窗口计数、调用绑定和账务事件。各场景隔离租户，避免上一条 `UNKNOWN` 阻塞下一条预扣。未装配的端点不计为已通过。
+以下为[中转站对照](./08-reference-projects.md)衍生的回归场景。内部收费联合测试使用 `ChatCompletionAttempt` 测试适配器分别统计回环 A、B 收到的 POST，用真实 Redis 和 PostgreSQL 核对窗口计数、调用绑定和账务事件。上游成功时由适配器提供固定 usage，不测试厂商协议解析。不同场景隔离租户；开发入口回退、收费 HTTP 及伪造请求头不在此联合测试范围。
 
 **同一个 429，三种预期**（FR-2.3、FR-3.3、FR-3.5、FR-6.1）。A 返回 429，B 正常且有完整用量。开发入口配置 A → B，收费组件只绑定 A。
 
@@ -102,7 +104,7 @@ Redis 限流组件以真实 Redis 7 验证并发 RPM / TPM 准入不超限、拒
 | --- | --- | --- |
 | 本地 TPM 拒绝 | 0 / 0 | RPM 已消耗，拒绝的 TPM 不增加，无预扣。装配后应返回 `429 TPM_LIMIT_EXCEEDED` 和 `Retry-After`，不记渠道失败 |
 | 开发入口收到 A 的 429 | 1 / 1 | 首个有效内容前切换一次，返回 B 的结果，不产生账务记录 |
-| 内部收费已派发，A 返回 429 | 1 / 0 | 无最终证据，清理成功后为 `UNKNOWN`，冻结额保留。同租户同号重放时两个计数均不变 |
+| 内部收费已派发，A 返回 429 | 1 / 0 | 无最终证据，清理成功后为 `UNKNOWN`，冻结额保留。同租户同号重放时 A/B 的 POST 数均不变，重放仍消耗已准入的 RPM、TPM |
 
 **可复算的价格样例**（FR-3.4、FR-3.7）。固定输入上限 1000，`maxTokens=200`，输入、输出每百万 Token 分别为 1500、2500 micros。按 [V1 账务函数](../penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql) 分项向上取整。TPM 预留 1200，冻结 `ceil(1.5) + ceil(0.5) = 3` micros。上游实际用量为 400、100 时结算 `ceil(0.6) + ceil(0.25) = 2` micros，解除本次全部冻结，TPM 窗口仍计 1200。预扣后换价不得影响该请求。缺价拒绝，显式零价按零计算。
 
@@ -155,7 +157,7 @@ Redis 限流组件以真实 Redis 7 验证并发 RPM / TPM 准入不超限、拒
 
 M0 的 `.github/workflows/ci.yml` 已配置 Linux / Windows 的 `clean verify`、ArchUnit、JaCoCo 行覆盖率 80%、CycloneDX SBOM，以及 Gitleaks / Trivy 扫描任务。扫描器在 CI 内处理源码和 SBOM，拉取公开漏洞数据库，不上传源码或依赖清单。远程 CI 是否通过以实际运行记录为准。
 
-M0 历史基线未包含业务代码。当前已启用协议契约与分支覆盖率，增加独立 Ubuntu 账务任务执行 `-pl penstock-governance -am -Pbilling-integration clean verify`，真实创建 PostgreSQL 并强制重启验证。普通构建仍不依赖 Docker。Redis 与控制台对应门禁随功能加入。ArchUnit 对空业务模块允许无匹配类，同时读取子模块 POM 检查声明依赖，避免空骨架被误报为业务边界已充分验证。
+M0 历史基线未包含业务代码。当前已启用协议契约与分支覆盖率，独立 Ubuntu 账务任务执行 `-pl penstock-governance -am -Pbilling-integration clean verify`，验证真实 PostgreSQL 强制重启恢复、Redis 限流与两者联合的收费编排。普通构建仍不依赖 Docker。控制台对应门禁随功能加入。ArchUnit 对空业务模块允许无匹配类，同时读取子模块 POM 检查声明依赖，避免空骨架被误报为业务边界已充分验证。
 
 本地执行 `./mvnw clean verify`，Windows 使用 `.\mvnw.cmd clean verify`。M0 的 HTTP 冒烟测试启动真实随机端口，不依赖公网或 Docker。另有授权回归测试携带有效 CSRF token 与模拟登录用户，确认写请求由授权规则拒绝，避免仅凭 CSRF 403 判断授权正确。CI 还使用 Python 3.12 执行 `scripts/smoke.py` 启动最终 JAR 并检查 HTTP 边界。
 
