@@ -29,7 +29,7 @@
 
 ### 2.2 对照当前代码后的优先级
 
-以本地 `87918bd` 为基线，实际交付见 [MVP 进度](./10-mvp-progress.md)。阶段字母对应[全栈路线](./11-fullstack-development-roadmap.md)，下表均为待实现建议。
+以本地 `87918bd` 为基线，实际交付见 [MVP 进度](./10-mvp-progress.md)。阶段字母对应[产品开发路线图](./11-fullstack-development-roadmap.md)，下表均为待实现建议。
 
 | 顺序 | 已有基础与缺口 | 下一项可独立验收的改进 |
 | --- | --- | --- |

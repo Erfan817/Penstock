@@ -29,24 +29,24 @@
   - 测试策略：`docs/07-testing-strategy.md`
   - 架构决策：`docs/adr/`
   - 同类项目参考：`docs/08-reference-projects.md`
-  - [Java 全栈开发路线与验收清单](./docs/11-fullstack-development-roadmap.md)，多 Agent 分支分工见 §7
+  - [产品开发路线图与验收清单](./docs/11-fullstack-development-roadmap.md)
 
 ---
 
-## 2. 工程目录与多 Agent 并行分工边界（Ownership Matrix）
+## 2. 模块职责与依赖边界
 
-为支持多 Agent 并行开发且避免合并冲突，严格按 Maven 模块与前端目录划分职责边界：
+按 Maven 模块与前端目录划分职责，跨模块协作遵循下表约束。
 
-| 模块 / 目录 | 职责范围 | 典型 Agent 角色 | 边界约束 |
-| :--- | :--- | :--- | :--- |
-| `penstock-common/` | Canonical IR、统一错误码、SPI 接口、通用 DTO/VO | **Core Architect Agent** | 禁止引入 WebFlux/DB 具体实现依赖；IR/SPI 变更须经主协调 Agent 评审 |
-| `penstock-protocol/` | OpenAI / Anthropic / Gemini 协议编解码与 SSE 状态机 | **Protocol Agent** | 禁止直接操作 Redis / PostgreSQL；只依赖 `penstock-common` |
-| `penstock-core/` | 响应式 Filter Pipeline、四层路由引擎、负载均衡、TTFT/Fallback、熔断 | **Gateway Core Agent** | 禁止直接编写业务逻辑或控制面 CRUD；只依赖 `penstock-common` |
-| `penstock-governance/` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、AC 护栏、pgvector 语义缓存、账单事件 | **Governance Agent** | 禁止修改协议解析细节；只依赖 `penstock-common` |
-| `penstock-mcp/` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | **MCP Agent** | 禁止修改 LLM 计费与路由核心；只依赖 `penstock-common` |
-| `penstock-control/` | 控制面 REST API、渠道/模型/Key 管理、Pub/Sub 广播、统计聚合、管理面鉴权 | **Control Plane Agent** | 禁止在数据面路径引入阻塞 JDBC 调用 |
-| `penstock-bootstrap/` | Spring Boot 主入口、自动装配、Prometheus/OTel 暴露、Flyway 装配、E2E 测试 | **Infra & QA Agent** | 仅负责装配与端到端测试 |
-| `penstock-ui/` | Vue 3 管理控制台（大盘、渠道、Key、MCP、Playground、审计） | **Frontend Agent** | 严禁修改后端 Java 代码；接口以 OpenAPI 契约为准 |
+| 模块 / 目录 | 职责范围 | 边界约束 |
+| :--- | :--- | :--- |
+| `penstock-common/` | Canonical IR、统一错误码、SPI 接口、通用 DTO/VO | 禁止引入 WebFlux/DB 具体实现依赖；IR/SPI 变更须经主协调 Agent 评审 |
+| `penstock-protocol/` | OpenAI / Anthropic / Gemini 协议编解码与 SSE 状态机 | 禁止直接操作 Redis / PostgreSQL；只依赖 `penstock-common` |
+| `penstock-core/` | 响应式 Filter Pipeline、四层路由引擎、负载均衡、TTFT/Fallback、熔断 | 禁止直接编写业务逻辑或控制面 CRUD；只依赖 `penstock-common` |
+| `penstock-governance/` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、AC 护栏、pgvector 语义缓存、账单事件 | 禁止修改协议解析细节；只依赖 `penstock-common` |
+| `penstock-mcp/` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | 禁止修改 LLM 计费与路由核心；只依赖 `penstock-common` |
+| `penstock-control/` | 控制面 REST API、渠道/模型/Key 管理、Pub/Sub 广播、统计聚合、管理面鉴权 | 禁止在数据面路径引入阻塞 JDBC 调用 |
+| `penstock-bootstrap/` | Spring Boot 主入口、自动装配、Prometheus/OTel 暴露、Flyway 装配、E2E 测试 | 仅负责装配与端到端测试 |
+| `penstock-ui/` | Vue 3 管理控制台（大盘、渠道、Key、MCP、Playground、审计） | 严禁修改后端 Java 代码；接口以 OpenAPI 契约为准 |
 
 ### 跨模块协作铁律
 1. **契约先行**：涉及 `penstock-common` 中的 Canonical IR 或 SPI 接口变更，必须由主协调 Agent 统一修改并提交，再通知下游 Agent 拉取。
@@ -62,7 +62,7 @@
 - 新开发任务先对照 `docs/11-fullstack-development-roadmap.md` 选定阶段，并标注阶段、对应 FR、非目标和验收条件。全栈目标是在保留网关定位的基础上补齐控制台、管理 API、端到端用户旅程和可复现演示。
 - 优先交付可独立验收的纵向链路：HTTP 入口 → 身份/租户授权 → 路由与上游调用 → 计量/结算 → 管理查询与审计 → 前端展示。MVP 收费链路必须遵守对应 ADR，不能把独立组件视为已经接入。
 - UI 使用 Vue 3 + TypeScript + Vite。管理 API 以 OpenAPI 契约为准，前端生成类型；关键权限和租户隔离始终在服务端实施。
-- 不为简历关键词引入未解决架构负担。阶段外协议、MCP、PII、语义缓存、微服务拆分或额外中间件需有明确产品目标、故障边界与验收依据。
+- 阶段外协议、MCP、PII、语义缓存、微服务拆分或额外中间件需有明确产品目标、故障边界与验收依据。
 - 协议和渠道接入按能力逐项交付。实现者必须更新 `CapabilityProfile`、映射/降级表和契约测试，不得仅因 HTTP 请求成功就标记协议兼容。
 - 新增功能前先写清故障行为、资源上限、权限边界和验收测试。未决账务 RPO、配置发布原子性或协议语义问题不得由实现者静默拍板，应新增/更新 Proposed ADR 并在交付说明中列出。
 
@@ -163,7 +163,7 @@ cd penstock-ui && npm run build && npx vue-tsc --noEmit
   - `scope`：`common` | `protocol` | `core` | `governance` | `mcp` | `control` | `ui` | `infra` | `docs`
   - 示例：`feat(governance): add atomic reserve/reconcile lua scripts`
 - **PR 要求**：描述变更内容、关联需求编号（如 `FR-3.4`）、测试方式与影响范围；跨模块变更需列出受影响模块 Owner。
-- **并行任务认领**：先查[分支分工表](./docs/11-fullstack-development-roadmap.md#7-多-agent-分支分工)、现有 PR 和工作树。主协调 Agent 分配负责人、写入目录、共享契约和验收场景。每个开发 Agent 使用独立分支与工作树，避免重复认领或同时改写共享文件。
+- **并行任务认领**：按[协作规范](./docs/12-collaboration.md)核对任务范围、现有 PR 和工作树。主协调 Agent 分配负责人、写入目录、共享契约和验收场景。每个开发 Agent 使用独立分支与工作树，避免重复认领或同时改写共享文件。
 
 ### 7.1 小增量合并节奏
 
