@@ -51,7 +51,7 @@ public final class AdminSessionService implements AutoCloseable {
 
     Mono<Session> login(String username, String password, @Nullable String previous) {
         return Mono.defer(() -> {
-            admit();
+            admit(username);
             var account = accounts.get(username);
             // Unknown names pay the same cost but never allocate per-name state or authenticate.
             String hash = (account == null ? accounts.values().iterator().next() : account).passwordHash();
@@ -63,8 +63,12 @@ public final class AdminSessionService implements AutoCloseable {
         }).onErrorMap(RejectedExecutionException.class, e -> new GatewayException(DEPENDENCY_UNAVAILABLE));
     }
 
-    private synchronized void admit() {
+    private synchronized void admit(String username) {
         var now = clock.instant();
+        var failed = failures.get(username);
+        if (failed != null && failed.count >= 5 && now.isBefore(failed.until)) {
+            throw new GatewayException(RPM_LIMIT_EXCEEDED);
+        }
         while (!attempts.isEmpty() && !attempts.getFirst().isAfter(now.minusSeconds(60))) { attempts.removeFirst(); }
         if (attempts.size() >= 60) { throw new GatewayException(RPM_LIMIT_EXCEEDED); }
         attempts.addLast(now);

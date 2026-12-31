@@ -103,7 +103,7 @@ flowchart TB
 ```
 
 - 网关节点完全无状态：配置走 Caffeine L1 + 周期对账，MCP 会话在 Redis。持久账务以 PostgreSQL 为权威，Redis 不承载账务缓冲。
-- 控制面与数据面同进程（模块化单体），控制面数据库访问使用独立线程池；多节点均可提供管理 API（无本地状态）。
+- 控制面与数据面同进程（模块化单体），控制面数据库访问使用独立线程池。多节点管理 API 是目标；当前 §3.11 的本地会话仅限单实例，不满足无状态扩缩容。
 - Redis 采用 Sentinel/主从，开启 AOF；PostgreSQL 采用主从 + 每日全量备份 + WAL 归档。
 - 数据面限流设计使用 Redis（fail-closed，限流组件尚未装配）；PostgreSQL 是权威账务，不可用时收费调用必须 fail-closed（拒绝且不调用上游），不得放行后补账。当前收费入口尚未装配，未收费开发入口不受影响。
 
@@ -180,7 +180,7 @@ flowchart TB
 | `PENSTOCK_KEY_PEPPER` | 是 | Virtual Key 哈希 pepper |
 | `SPRING_DATASOURCE_URL` / `USERNAME` / `PASSWORD` | 是 | PostgreSQL 连接 |
 | `SPRING_DATA_REDIS_URL` | 是 | Redis 连接 |
-| `PENSTOCK_ADMIN_BOOTSTRAP_USERNAME` / `PASSWORD` | 首次 | 首次启动创建管理员账号（之后应禁用） |
+| `PENSTOCK_ADMIN_ENABLED` / `PENSTOCK_ADMIN_ORIGIN` / `PENSTOCK_ADMIN_ACCOUNTS` | 可选 | 显式启用单实例管理登录，见 §3.11。无首次启动默认账号，不接受明文密码配置 |
 | `PENSTOCK_NODE_ID` | 否 | 节点标识，默认自动生成 |
 
 ---
@@ -199,7 +199,7 @@ flowchart TB
 | `management.endpoint.health.show-details` | `never` | 不对外泄露依赖详情 |
 | `logging.structured.format.console` | `logstash` | 控制台 JSON 日志 |
 
-M0 允许匿名 GET 健康探针，独立管理监听还允许 GET Prometheus。业务与管理监听均拒绝其他请求。当前无用户账户、登录入口和模型代理。
+M0 允许匿名 GET 健康探针，独立管理监听还允许 GET Prometheus。业务与管理监听均拒绝其他请求。未显式启用 §3.6 或 §3.11 时，不开放登录或模型代理。
 
 管理端口没有业务鉴权。部署到容器或远程主机时，覆盖管理地址前必须通过网络策略限制访问，禁止把 Prometheus 直接暴露到公网。M0 readiness 仅表示应用进程已就绪，不表示数据库、Redis、模型上游或路由配置已就绪。
 
@@ -277,6 +277,23 @@ ADR-0017 的 `RedisRateLimiter` 不自动装配，不读取 Redis 环境变量�
 每次调用固定 2 秒超时，无自动重试，超时或取消不保证服务器回滚计数。调用方只能使用已认证的 UUID tenantId / keyId，限额由可信策略提供，范围 0–1,000,000,000,000，零限额拒绝，TPM 单次预留为 1–1,000,000,000,000。没有默认业务限额和 fail-open。每维最多 61 个秒桶、成功准入 TTL 为 120 秒，窗口保守覆盖 60 秒，最多多限制约一秒。拒绝返回 1–61 秒重试建议，尚未映射实际 HTTP Retry-After 头。
 
 运行 Redis 7 真实测试可使用 `./mvnw -pl penstock-governance -am -Pratelimit-integration clean verify`，既有 billing-integration 会运行全部真实存储测试。新增 Lettuce 依赖为 Apache-2.0，由 Spring Boot BOM 锁定版本。Redis 只保存临时限流状态，重启丢失计数不影响权威财务事实，但会缩短限流保护。生产部署应使用专用受限命名空间与凭据，防止任意 Hash 写入，当前未完成 Redis Cluster 或 Sentinel 故障转移验收。
+
+### 3.11 单实例管理登录
+
+默认 `PENSTOCK_ADMIN_ENABLED=false`。仅允许单实例、同源 HTTPS，业务监听放在可信 TLS 终止代理后，仅代理可达，不对外提供明文 HTTP。使用独立可信主机，代理保留 `Origin`，不开放跨域，不缓存管理响应，不记录请求体、Cookie、令牌或 Set-Cookie；管理监听仍只用于探针和指标。
+
+1. 离线为每个账号生成独立随机盐的 Argon2id PHC 哈希。参数与 `new Argon2PasswordEncoder(16, 32, 1, 19456, 2)` 一致：版本 19，19 MiB，2 轮，并行度 1，盐 16 字节、输出 32 字节，标准 Base64 不带填充。使用受控工具交互式读密码，禁止在命令行、仓库或日志传明文。
+2. 通过 Secret 注入 `PENSTOCK_ADMIN_ACCOUNTS`，内容为 JSON 数组（1–64 项，最多 32768 个 UTF-16 单元）。每项 `username`（格式见 API §5.1）、`passwordHash`、`role`；`ADMIN` 不绑定租户，`TENANT_OWNER` 必须另设 `tenantId`（小写标准 UUID）。没有通配账号。该配置不验证租户存在性，部署方负责绑定核对。
+3. 设置 `PENSTOCK_ADMIN_ORIGIN` 为浏览器访问的精确 HTTPS origin，例如 `https://console.example`，不含路径、末尾斜线或凭据。再设置 `PENSTOCK_ADMIN_ENABLED=true` 并启动 JAR。缺少账号、重复用户名、角色绑定或哈希格式不合法、来源配置错误均拒绝启动。按 [API §5.1](./04-api-design.md#51-认证与权限) 调用登录、当前用户、登出；不要禁用 Secure Cookie 以便本地开发。
+
+| 资源 | 固定上限与行为 |
+| --- | --- |
+| 登录体 | 4096 字节、30 秒，超过限制拒绝 |
+| Argon2id | `admin-password` 最多 2 个工作线程，每线程排队 4 项，队满 503；另预留 JVM 和直接内存开销 |
+| 登录保护 | 进程滚动 60 秒最多受理 60 次，含未知用户名；同一已配置账号连续 5 次失败（相邻间隔小于 15 分钟）锁定 15 分钟，锁定中正确密码也拒绝，成功重置计数。429 建议保守等待 900 秒；代理另做来源限流 |
+| 会话 | 最多 1024 个，不挤掉其他有效会话，容量不足返回 503；登录后固定 30 分钟，过期查询或下次成功验证时回收 |
+
+账号和角色仅启动加载，撤销或轮换须更新 Secret 并重启。重启让全部会话失效，也清空登录保护；不支持滚动升级保留会话或多副本共享锁定。`admin.audit` 记录直连端地址（使用代理时是代理地址），部署方负责日志采集、保留和访问控制。日志丢失不触发事务回滚；不能作为要求持久、原子审计的业务写入方案。无管理数据库或 Redis 依赖。
 
 ## 4. 优雅停机与滚动发布
 

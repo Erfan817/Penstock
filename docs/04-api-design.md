@@ -7,7 +7,7 @@
 
 ## 1. 通用约定
 
-默认关闭业务调用入口，仅 GET `/actuator/health`、`/actuator/health/liveness`、`/actuator/health/readiness` 及独立管理监听的 `/actuator/prometheus` 可公开读取。下节的开发网关必须显式启用，生产鉴权、租户账务与管理 API 尚未实现。部署边界见运维手册 §3.5。
+默认关闭业务调用入口，仅 GET `/actuator/health`、`/actuator/health/liveness`、`/actuator/health/readiness` 及独立管理监听的 `/actuator/prometheus` 可公开读取。开发网关和 §5 的单实例管理登录须分别显式启用。生产模型鉴权与租户收费尚未装配到 HTTP。部署边界见运维手册 §3.5、§3.6、§3.11。
 
 - 数据面端点协议格式尽量与对应厂商原生 API 保持兼容，便于现有 SDK 直接接入；网关特有错误码通过协议错误体中的 `code` 字段与响应头 `x-penstock-error-code` 暴露。
 - 请求/响应编码：`application/json; charset=utf-8`；流式为 `text/event-stream`。
@@ -23,7 +23,7 @@
 
 ### 1.1 当前可用的文本开发入口
 
-本节属于 MVP 文本链路增量，不表示完整 MVP 已验收。显式开发模式仅实现 GET `/v1/models`、POST `/v1/chat/completions` 和 POST `/v1/messages`。响应携带 `x-penstock-mode: unbilled-development`。访问 Key 从运行环境注入，OpenAI 入口读取 Bearer，Anthropic 入口读取 x-api-key 并要求 `anthropic-version=2023-06-01`，不接受 Cookie、Basic 或查询参数鉴权。生产 Virtual Key、租户、限流、账务与管理 API 仍待后续实现。
+本节属于 MVP 文本链路增量，不表示完整 MVP 已验收。显式开发模式仅实现 GET `/v1/models`、POST `/v1/chat/completions` 和 POST `/v1/messages`。响应携带 `x-penstock-mode: unbilled-development`。访问 Key 从运行环境注入，OpenAI 入口读取 Bearer，Anthropic 入口读取 x-api-key 并要求 `anthropic-version=2023-06-01`，不接受 Cookie、Basic 或查询参数鉴权。该入口不接入生产 Virtual Key、租户、限流或账务，也不接受 §5 的管理身份。
 
 支持文本、开头的 system 消息、非流式与 SSE、max_tokens、temperature、top_p、停止词与真实 provider usage。逻辑模型通过启动配置绑定上游，响应返回逻辑模型别名，客户端凭证不透传。图片、工具、推理字段与结构化输出被明确拒绝，能力详情见技术设计 §5。
 
@@ -171,11 +171,21 @@
 
 ### 5.1 认证与权限
 
-当前管理 HTTP API 尚未实现。ADR-0015 的持久 Virtual Key 为独立内部组件，创建、禁用、租户暂停/恢复与审计同事务，运行服务只能验证凭据，管理服务只能执行管理函数，不能直接读取摘要表。该组件不验证最终管理员身份，也未接入现有开发入口。创建结果包含一次性明文，响应丢失不能重取同一密钥，列表、轮换和孤儿 Key 处理待管理 API 实现。空模型/协议白名单拒绝，禁用和暂停对下一次数据库鉴权生效，已鉴权的在途调用不会自动取消。以下会话与角色描述仍是待实现契约。
+当前只开放以下三个认证操作，默认关闭。启用、代理和故障边界见[运维手册 §3.11](./06-deployment-operations.md#311-单实例管理登录)。所有路径相对 `/admin/api/v1`；响应采用 §5.2、`Cache-Control: no-store`，不在 URL 携带凭据。
 
-- 控制台：`POST /auth/login`（用户名 + 密码）建立会话 Cookie；写操作需 `X-CSRF-Token` 头。
-- 自动化：`Authorization: Bearer pen_adm_...`。
-- 角色：`ADMIN`、`TENANT_OWNER`。`TENANT_OWNER` 的请求只能访问自身租户数据；越权返回 `403 PERMISSION_DENIED`。
+| 操作 | 请求 | 成功 `data` |
+| --- | --- | --- |
+| `POST /auth/login` | `Content-Type: application/json`，`X-CSRF-Token: login`；仅接受字符串 `username`（`[A-Za-z0-9_.@-]{1,64}`，区分大小写）、`password`（非空白，最多 256 个 UTF-16 单元） | `identity`（`username`、`role`、仅租户负责人有 `tenantId` UUID）、`csrfToken`、`expiresAt`（UTC）；设置新会话 Cookie |
+| `GET /auth/me` | 会话 Cookie | 与登录同形，返回同一 CSRF Token 和到期时间，不续期 |
+| `POST /auth/logout` | 会话 Cookie，`X-CSRF-Token` 值为上面返回的 `csrfToken` | `{"loggedOut":true}`，删除服务端会话，Cookie `Max-Age=0` |
+
+`__Host-penstock-admin` 限当前主机，`Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=1800`。登录前没有会话令牌，固定头要求浏览器发起非简单请求，跨域不开放预检；所有写操作若有 `Origin` 必须与服务端配置完全相同。登录后的写操作必须校验随机令牌，不能继续用 `login`。拒绝模型 Key、自动化 Token 或角色头代替 Cookie。
+
+登录格式错、重复或额外字段、读取超过 30 秒返回 `400 INVALID_REQUEST`，超过 4096 字节为 `413 PAYLOAD_TOO_LARGE`。用户名密码不匹配、缺少有效会话或登出后再次访问为 `401 AUTHENTICATION_FAILED`。CSRF 或来源不符、无资源权限为 `403 PERMISSION_DENIED`。登录限流或锁定为 `429 RPM_LIMIT_EXCEEDED`（保守建议 `Retry-After: 900`），队列或会话容量耗尽为 `503 DEPENDENCY_UNAVAILABLE`。错误 `details` 为空对象。`ADMIN` 有全局权限，`TENANT_OWNER` 仅本租户，未声明的操作对两者都拒绝。
+
+[OpenAPI 3.1 快照](../penstock-control/openapi.json) 是类型生成输入。`./mvnw -pl penstock-bootstrap -am test -Dtest=AdminHttpTest -Dsurefire.failIfNoSpecifiedTests=false` 用测试范围 springdoc 读取注解，在 `penstock-bootstrap/target/admin-openapi.json` 导出固定相对服务器地址的契约，并对照真实 HTTP 与快照。契约变化时先审查生成差异，再更新快照并重跑。应用 JAR 不提供 `/v3/api-docs` 或 Swagger UI。
+
+ADR-0015 的持久 Virtual Key 为独立内部组件，创建、禁用、租户暂停/恢复与审计同事务，运行服务只能验证凭据，管理服务只能执行管理函数，不能直接读取摘要表。该组件不验证最终管理员身份，也未接入现有开发入口。创建结果包含一次性明文，响应丢失不能重取同一密钥，列表、轮换和孤儿 Key 处理待管理 API 实现。空模型/协议白名单拒绝，禁用和暂停对下一次数据库鉴权生效，已鉴权的在途调用不会自动取消。下文除认证外的管理资源、自动化 Token 和示例请求均为后续设计。
 
 ### 5.2 响应封装
 

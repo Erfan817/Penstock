@@ -194,6 +194,27 @@ class AdminHttpTest {
         signedIn("locked");
     }
 
+    @Test void auditContainsServerIdentityButNoSecrets() {
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("admin.audit");
+        var events = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        try {
+            var auth = signedIn("owner");
+            denied(resource(auth, "global"));
+            String submitted = UUID.randomUUID().toString();
+            unauthorized(login(submitted, PASSWORD));
+            var fields = events.list.stream().map(event -> event.getKeyValuePairs().toString()).toList();
+            assertThat(fields).hasSize(3);
+            assertThat(fields.getFirst()).contains("LOGIN", "owner", TENANT.toString(), "requestId");
+            assertThat(fields.get(1)).contains("403", "owner");
+            assertThat(fields.toString()).doesNotContain(PASSWORD, HASH, auth.cookie().getValue(), auth.csrf(), submitted);
+        } finally {
+            logger.detachAppender(events);
+            events.stop();
+        }
+    }
+
     @Test void allowOnlyAuthorizedResources() {
         unauthorized(client.get().uri(AUTH + "me").header("Authorization", "Bearer " + UUID.randomUUID()).exchange());
         unauthorized(client.post().uri(AUTH + "logout").exchange());

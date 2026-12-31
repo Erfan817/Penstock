@@ -44,8 +44,11 @@ public final class AdminAccessFilter implements WebFilter {
     }
 
     public AdminAccessFilter(AdminSessionService sessions, String origin, List<Resource> resources) {
-        var uri = URI.create(origin);
+        URI uri;
+        try { uri = URI.create(origin); }
+        catch (IllegalArgumentException ignored) { throw new IllegalArgumentException("Invalid admin origin"); }
         if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
+                || uri.getPort() == 0 || uri.getPort() > 65535 || origin.endsWith(":")
                 || !origin.equals("https://" + uri.getRawAuthority())) {
             throw new IllegalArgumentException("An HTTPS admin origin is required");
         }
