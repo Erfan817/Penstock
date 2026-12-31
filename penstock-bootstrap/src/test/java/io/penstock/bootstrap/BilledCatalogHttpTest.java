@@ -89,9 +89,12 @@ class BilledCatalogHttpTest {
                 .consumeWith(result -> assertThat(new String(result.getResponseBody(), java.nio.charset.StandardCharsets.UTF_8))
                         .doesNotContain(KEY, "private-target", "private-price", "127.0.0.1"));
         client.post().uri("/v1/messages").cookie(COOKIE, cookie).header("Idempotency-Key", UUID.randomUUID().toString())
-                .exchange().expectStatus().isUnauthorized().expectHeader().valueEquals("x-penstock-error-code", "AUTHENTICATION_FAILED");
+                .exchange().expectStatus().isUnauthorized().expectHeader().valueEquals("x-penstock-error-code", "AUTHENTICATION_FAILED")
+                .expectBody().returnResult();
         var management = WebTestClient.bindToServer().baseUrl("http://127.0.0.1:" + metrics).build();
-        management.get().uri("/admin/api/v1/channels").cookie(COOKIE, cookie).exchange().expectStatus().isUnauthorized();
-        management.post().uri("/v1/messages").cookie(COOKIE, cookie).exchange().expectStatus().isForbidden();
+        management.get().uri("/admin/api/v1/channels").cookie(COOKIE, cookie).exchange().expectStatus().isUnauthorized()
+                .expectBody().returnResult();
+        management.post().uri("/v1/messages").cookie(COOKIE, cookie).exchange().expectStatus().isForbidden()
+                .expectBody().returnResult();
     }
 }
