@@ -958,7 +958,7 @@ sequenceDiagram
 ### 12.4 健康检查
 
 - `GET /actuator/health/liveness`：进程存活。
-- `GET /actuator/health/readiness`：配置快照已加载 + Redis 可用（收费模式使用，探针未检查其连通性）；PostgreSQL 作为权威账务不可用时收费调用必须 fail-closed（拒绝且不调用上游），收费入口默认关闭；控制面相关端点返回 503。
+- `GET /actuator/health/readiness`：应用就绪状态，不验证收费所需的 PostgreSQL 授权或 Redis 连通性。两者不可用时收费调用拒绝，不调用上游；不能只看探针判断收费是否可用。
 - 优雅停机期间 readiness 立即置为 `OUT_OF_SERVICE`。
 
 ---

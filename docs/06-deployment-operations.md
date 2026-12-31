@@ -307,7 +307,7 @@ ADR-0017 的 `RedisRateLimiter` 不自动装配，不读取 Redis 环境变量�
 2. 单独创建无成员关系、无所有权及特权的登录角色，限制到目标库。由迁移所有者对该库执行 `psql -X -v runtime_role=billed_runtime -f penstock-bootstrap/src/test/resources/billed-runtime.sql`（替换角色名）。只授予两个 schema 的 USAGE 和 `lookup_key`、`prepare_invocation`、`dispatch_invocation`、`abort_invocation`、`record_usage`、`settle` 六个函数。**不要**对该角色再运行通用 `deploy/billing-grants.sql`。连接每次借出检查这些函数、直接表权限、schema 创建权、主要角色特权及主库持久化条件，检查失败拒绝操作。部署方仍须审计角色继承、列授权、其他 schema 和权限变更；检查不能避免检查后撤权。
 3. 独立受信操作服务通过 §3.7–3.8 的操作角色和函数开户、入账并签发有模型/协议授权的 Key，记录租户及 Key UUID，安全分发一次性明文。签发方与网关注入相同的随机 pepper（UTF-8 字节 32–1024，不做 Base64 解码）。网关不持有迁移或操作凭据，不自动开户、充值、签发或解除 UNKNOWN。
 4. Redis 7 使用专用实例和 ACL 用户，重置既有授权后仅允许 `~pen:*:rl:* +eval +time +hlen +hgetall +hdel +hincrby +expire +ping +hello`，独立设置凭据。PG 和 Redis 均默认开启校验证书的 TLS，只有字面地址 `127.0.0.1` 可显式设 `tls: false` 做本地验证。禁止使用管理员或匿名用户。
-5. 从受控环境提供下列占位值，用 `--spring.config.additional-location=file:...` 加载独立配置。收费不需要开发访问 Key。路由、权限策略与价格只在启动时绑定，更新后重启；无通配策略或默认价格。
+5. 从受控环境提供下列占位值，用 `--spring.config.additional-location=file:...` 加载独立配置。每个列表须在同一配置源中完整提供，不能用另一个源只覆盖列表中的凭据字段；使用环境变量占位符注入。收费不需要开发访问 Key。路由、权限策略与价格只在启动时绑定，更新后重启；无通配策略或默认价格。
 
 ```yaml
 penstock:
