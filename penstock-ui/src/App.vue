@@ -25,7 +25,8 @@ const overrides = computed(() => ({ common: {
 
 watch(() => session.current, (current, previous) => {
   if (previous && !current) void router.replace('/login')
-  if (current && (router.currentRoute.value.path === '/login' || (previous && current.identity.role !== previous.identity.role))) {
+  const path = router.currentRoute.value.path
+  if (current && (path === '/login' || (previous && current.identity.role !== previous.identity.role && path !== '/403'))) {
     void router.replace('/session')
   }
 })

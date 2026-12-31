@@ -42,7 +42,8 @@ watch(() => route.path, () => { if (narrow.matches) collapsed.value = true })
       </header>
       <main class="content">
         <div v-if="session.error" class="feedback" role="alert">{{ session.error }}</div>
-        <RouterView v-if="route.path !== '/login'" />
+        <RouterView v-if="route.path !== '/login' && (!route.meta.roles || menu.some(page => page.path === route.path))"
+          :key="identity.username" />
       </main>
     </div>
   </div>

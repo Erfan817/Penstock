@@ -129,6 +129,24 @@ it('guards direct navigation, refuses role and redirect parameters and leaves un
   expect(router.currentRoute.value.path).toBe('/403')
   await router.push('/platform')
   expect(router.currentRoute.value.path).toBe('/platform')
+  await router.push('/routing')
+  expect(router.currentRoute.value.path).toBe('/routing')
   await router.push('/missing')
   expect(router.currentRoute.value.meta.title).toBe('页面不存在')
+})
+
+it('guards the catalog against direct tenant navigation, even with an ADMIN query', async () => {
+  const store = useSession()
+  store.ready = true
+  store.current = {
+    identity: { role: 'TENANT_OWNER', username: 'tenant', tenantId: crypto.randomUUID() },
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  }
+  const router = makeRouter(createMemoryHistory())
+  await router.push('/routing?role=ADMIN')
+  expect(router.currentRoute.value.path).toBe('/403')
+  expect(fetcher).not.toHaveBeenCalled()
+  store.invalidate()
+  await router.push('/routing')
+  expect(router.currentRoute.value.path).toBe('/login')
 })

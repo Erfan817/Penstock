@@ -11,6 +11,7 @@ export const roleNames: Record<Role, string> = { ADMIN: '平台管理员', TENAN
 export const pages = [
   { path: '/session', component: SessionView, meta: { title: '当前会话', icon: 'user', roles: ['ADMIN', 'TENANT_OWNER'] as Role[] } },
   { path: '/platform', component: ScopeView, meta: { title: '平台访问范围', icon: 'layers', roles: ['ADMIN'] as Role[] } },
+  { path: '/routing', component: () => import('../views/CatalogView.vue'), meta: { title: '模型与渠道', icon: 'routing', roles: ['ADMIN'] as Role[] } },
   { path: '/tenant', component: ScopeView, meta: { title: '我的租户', icon: 'layers', roles: ['TENANT_OWNER'] as Role[] } },
 ] as const
 
