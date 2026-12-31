@@ -577,10 +577,10 @@ ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配
 
 #### 7.2.1 可信限额如何接入收费编排
 
-阶段 A 提案，关联 FR-3.1、FR-3.3、FR-3.4、FR-3.7。当前 `BilledCompletionService` 与 `RedisRateLimiter` 仍独立。建议在收费编排内部复用一次鉴权结果，保留数据库对 `prepare` 和 `dispatch` 的权限复查。
+阶段 A 已实现内部非流式接入，关联 FR-3.1、FR-3.3、FR-3.4、FR-3.7。`BilledCompletionService` 每次订阅持久鉴权一次，复用鉴权结果调用 `RedisRateLimiter`，数据库在 `prepare` 和 `dispatch` 复查权限。不开放收费 HTTP、收费限流 `Retry-After`、流式收费或动态策略发布。
 
-1. **确定身份与限额**。用鉴权结果中的 `(tenantId, keyId)` 查服务端受控的只读限额配置。首期按 Key 明确配置 RPM/TPM，沿用 §7.2 范围。无匹配、重复、越界或策略读取失败时拒绝，禁止回落到无限额度。请求头、模型别名和客户端分组不能提供或抬高限额。
-2. **先检查 RPM**。通过后取得固定 `CompletionBillingRoute`。检查输出上限、目标编码能力、渠道、价格版本和输入输出单价。缺价与显式零价必须在构造数值对象前区分，缺失即拒绝。校验失败不进入 TPM 或预扣。
+1. **确定身份与限额**。用鉴权结果中的 `(tenantId, keyId)` 查服务端 `KeyRatePolicies` 只读快照（最多 4096 条）。首期按 Key 明确配置 RPM/TPM，沿用 §7.2 范围。无匹配、重复、越界或策略读取失败时拒绝，禁止回落到无限额度。请求头、模型别名和客户端分组不能提供或抬高限额。
+2. **先检查 RPM**。通过后取得固定 `CompletionBillingRoute`。检查输出上限和目标编码能力。渠道、价格版本及输入输出单价在构造路由时校验，缺价拒绝，显式零价允许。校验失败不进入 TPM 或预扣。
 3. **统一预留口径**。按 `inputTokenLimit + request.maxTokens()` 做 TPM 准入，随后将同一对计数分别传给 PostgreSQL 预扣。两个 Redis 操作各自原子，已准入的窗口用量不因下游失败而补偿。不得把限额检查包进数据库事务。
 4. **固定价格与派发**。`prepare` 绑定渠道、价格版本与单价，后续变价不重算在途请求。`dispatch` 成功提交后才允许单次传输。最终证据、结算和未知状态沿用 §7.3；开发入口保持未计费。
 
@@ -876,11 +876,14 @@ sequenceDiagram
 
 ### 10.3 管理面鉴权与权限模型
 
-- **角色**：`ADMIN`（全局）、`TENANT_OWNER`（仅本租户资源）。
-- **控制台登录**：用户名 + 密码（Argon2id 哈希）→ 服务端会话（HttpOnly + Secure + SameSite=Lax Cookie）；写操作校验 CSRF Token；登录失败限流与锁定。
-- **自动化调用**：管理 API Token（`pen_adm_...`，数据库存哈希，可吊销），`Authorization: Bearer`。
-- **权限**：`TENANT_OWNER` 只能访问自身租户的 Key、额度、审计、MCP ACL；不能修改渠道、逻辑模型、全局护栏。
-- 所有管理面写操作写入 `admin_audit_log`（操作者、资源、变更前后摘要、IP、时间）。
+[ADR-0018](./adr/0018-admin-session-boundary.md) 的单实例增量默认关闭。显式启用后只在业务监听提供 [登录、当前用户、登出](./04-api-design.md#51-认证与权限)。独立安全链不复用模型 Key、Basic、Bearer 或其他 Spring 会话。
+
+- **身份**：启动时读取用户名、Argon2id 哈希、角色和租户绑定。`ADMIN` 可操作全局及任一租户；`TENANT_OWNER` 仅可操作自身 UUID 对应的租户资源。过滤器默认拒绝，新增资源须显式注册操作和授权策略，用服务端实际归属校验，不能信任请求中的角色或租户。当前仅测试挂载资源。
+- **登录**：请求体最多 4 KiB，30 秒截止。校验 JSON 与专用请求头，有 Origin 时必须同源。专用有界线程池校验密码，未知账号也执行同成本验证。进程级滚动限流、逐账号失败锁定与会话容量见[运维手册](./06-deployment-operations.md#311-单实例管理登录)。
+- **会话**：独立随机 256 位标识与 CSRF Token。Cookie 为 HttpOnly + Secure + SameSite=Lax；登录轮换当前 Cookie 对应的会话，登出删除，固定 30 分钟不滑动。其余写请求必须提交本会话 `X-CSRF-Token`。过期、登出或重启后下一次请求拒绝，不撤回已授权的在途操作。
+- **审计**：响应提交前输出 `admin.audit` 结构化日志，记录操作、已验证用户名和租户、直连地址、时间、请求号及 HTTP 状态；不记录输入用户名、原始路径、请求体、密码、哈希、Cookie 和 CSRF Token。未提交响应的断连不保证有日志，不保证与状态变化原子落盘。
+
+后续目标包括自动化管理 API Token、业务资源和持久化 `admin_audit_log`（含变更前后摘要），本次不开放。
 
 ---
 

@@ -58,6 +58,12 @@ V6 新增只追加 `billing.invocation`，以 tenant_id / request_id 为复合�
 
 `prepare_invocation` 在同一事务校验 Key、预扣并插入调用绑定，已有同号请求一律冲突。`dispatch_invocation` 在账户锁内复查 Key 禁用、数据库时间过期、租户与权限，成功提交后应用才调用上游。`abort_invocation` 仅清理匹配所有者，RESERVED 释放，DISPATCHED 转 UNKNOWN，EVIDENCED 按持久最终证据结算。数据库取消可能留下未知提交结果，仍需过期恢复。三个入口采用固定 search_path 的 SECURITY DEFINER，仅可信运行服务获执行权限，PUBLIC 无权限。内部组件不自动开放收费 HTTP。
 
+### 2.0.3 已实现的单实例管理身份
+
+[ADR-0018](./adr/0018-admin-session-boundary.md) 使用启动时注入的只读账号目录，键为唯一用户名。每项包含 Argon2id PHC 哈希、角色和可选租户 UUID（仅 `TENANT_OWNER` 必填，沿用 V5 的标识类型，不查询或创建租户）。不复用 Virtual Key 或账务角色。
+
+进程内保存会话标识、已验证身份、CSRF Token、绝对到期时间和独立的登录失败计数、锁定截止时间、滚动窗口。重启清空，审计输出到结构化日志。没有新建 PostgreSQL 表、Redis Key 或 Flyway 迁移；下文 `admin_user`、`admin_api_token` 和 `admin_audit_log` 仍是草案。
+
 ### 2.1 租户、管理员与 Virtual Key
 
 ```sql

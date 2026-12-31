@@ -1,4 +1,8 @@
 penstock:
+  admin:
+    enabled: ${PENSTOCK_ADMIN_ENABLED:false}
+    origin: ${PENSTOCK_ADMIN_ORIGIN:}
+    accounts: ${PENSTOCK_ADMIN_ACCOUNTS:}
   gateway:
     development-enabled: ${PENSTOCK_DEVELOPMENT_GATEWAY_ENABLED:false}
     access-key: ${PENSTOCK_DEVELOPMENT_ACCESS_KEY:}

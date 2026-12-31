@@ -32,9 +32,21 @@
         <jacoco.version>0.8.14</jacoco.version>
         <cyclonedx.version>2.9.1</cyclonedx.version>
         <scram.version>3.3</scram.version>
+        <bcprov.version>1.87</bcprov.version>
+        <swagger.version>3.0.0</swagger.version>
+        <springdoc.version>3.3.1</springdoc.version>
     </properties>
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.bouncycastle</groupId><artifactId>bcprov-jdk18on</artifactId><version>${bcprov.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.swagger.core.v3</groupId><artifactId>swagger-annotations</artifactId><version>${swagger.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.springdoc</groupId><artifactId>springdoc-openapi-starter-webflux-api</artifactId><version>${springdoc.version}</version>
+            </dependency>
             <!-- Driver transitive security update for CVE-2026-53712. -->
             <dependency>
                 <groupId>com.ongres.scram</groupId><artifactId>scram-client</artifactId><version>${scram.version}</version>
