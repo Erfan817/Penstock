@@ -104,11 +104,34 @@ class BilledCompletionServiceTest {
         try (var service = service(Mono.just(response))) {
             var missing = new ChatRequest("missing", request.messages(), false, true, 20, null, null, List.of());
             StepVerifier.create(service.complete("test-key", Protocol.OPENAI, requestId, missing))
-                    .expectErrorSatisfies(error -> code(error, GatewayErrorCode.RPM_LIMIT_EXCEEDED)).verify();
+                    .expectErrorSatisfies(error -> {
+                        code(error, GatewayErrorCode.RPM_LIMIT_EXCEEDED);
+                        assertThat(((GatewayException) error).retryAfterSeconds()).isEqualTo(7);
+                    }).verify();
             StepVerifier.create(service.complete("test-key", Protocol.OPENAI, requestId, request))
-                    .expectErrorSatisfies(error -> code(error, GatewayErrorCode.TPM_LIMIT_EXCEEDED)).verify();
+                    .expectErrorSatisfies(error -> {
+                        code(error, GatewayErrorCode.TPM_LIMIT_EXCEEDED);
+                        assertThat(((GatewayException) error).retryAfterSeconds()).isEqualTo(5);
+                    }).verify();
             verify(limiter).reserveTpm(tenant, key, 120, 30);
             verifyNoInteractions(database, ledger);
+            assertThat(calls).hasValue(0);
+        }
+    }
+
+    @Test void onlyExplicitPrepareConflictMeansDuplicate() {
+        var conflict = new io.r2dbc.spi.R2dbcNonTransientResourceException("BILLING_CONFLICT", "P0001");
+        var other = new io.r2dbc.spi.R2dbcNonTransientResourceException("BILLING_CONFLICT", "23505");
+        var ok = Mono.just(Map.<String,Object>of("ok", true));
+        when(rows.one()).thenReturn(Mono.error(conflict), ok, ok, Mono.error(conflict), ok,
+                Mono.error(other), ok, Mono.error(new java.util.concurrent.TimeoutException()), ok,
+                Mono.just(Map.of("ok", false)), ok, ok, Mono.just(Map.of("ok", false)), ok);
+        try (var service = service(Mono.just(response))) {
+            var operation = service.complete("test-key", Protocol.OPENAI, requestId, request);
+            StepVerifier.create(operation).expectErrorSatisfies(error -> code(error, GatewayErrorCode.BILLING_REQUEST_CONFLICT)).verify();
+            for (int i = 0; i < 5; i++) {
+                StepVerifier.create(operation).expectErrorSatisfies(error -> code(error, GatewayErrorCode.DEPENDENCY_UNAVAILABLE)).verify();
+            }
             assertThat(calls).hasValue(0);
         }
     }

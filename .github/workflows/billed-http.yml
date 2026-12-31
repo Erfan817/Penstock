@@ -1,0 +1,32 @@
+name: billed HTTP integration
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: billed-http-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packaged-billed-http:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: package the gateway
+        run: bash ./mvnw -B -ntp -DskipTests package
+      - name: verify billed HTTP against PostgreSQL 16, Redis 7 and a loopback provider
+        run: python -I scripts/smoke_billed.py

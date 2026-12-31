@@ -3,7 +3,7 @@
 > 状态：Draft · 版本：v0.3 · 更新：2026-12-31
 > 适用读者：后端 / 架构 / SRE / 测试。需求编号见 `01-functional-requirements.md`，默认配置值见 `06-deployment-operations.md` §3。
 >
-> 时效说明：本文早期草案中的 Redis 余额、预扣键 TTL 自动失效与 Redis Stream 账单缓冲等账务设计均已被 Accepted 的 [ADR-0012](./adr/0012-postgresql-durable-billing.md) 取代，仅作历史记录，不是当前架构。当前 PostgreSQL 权威账务的已实现边界见 §7.3 与 `10-mvp-progress.md`，收费入口尚未装配。
+> 时效说明：本文早期草案中的 Redis 余额、预扣键 TTL 自动失效与 Redis Stream 账单缓冲等账务设计均已被 Accepted 的 [ADR-0012](./adr/0012-postgresql-durable-billing.md) 取代，仅作历史记录，不是当前架构。当前 PostgreSQL 权威账务的已实现边界见 §7.3 与 `10-mvp-progress.md`，仅非流式收费入口可显式装配。
 
 ---
 
@@ -362,7 +362,7 @@ public record Usage(long inputTokens, long outputTokens, Long cachedInputTokens)
 | 流式 usage | 仅透传完整、非负且不回退的真实累计计数，缺失保持 unknown。Anthropic message_start 尚未知计数时省略未知 usage，最终 message_delta 补已知计数，因此不承诺该场景完全符合严格的原生 SDK schema |
 | 高级字段 | 图片、工具、思考与结构化输出尚未实现，明确返回 UNSUPPORTED_CONVERSION |
 
-当前异步传输位于 core，通过 common SPI 调用 codec。路由为启动时不可变快照与有界的顺序 Fallback，连接池默认 128、等待队列 256，最多 3 次上游尝试。首个可见文本前最多暂存 32 个元数据事件，空文本不累积。首字等待不被角色或 usage 事件延长，空闲与总时长超时独立，取消向上游传播，发出首个内容事件后不再 Fallback。SSE 字节分帧与缓冲释放使用 Spring WebFlux 的有界实现。固定收费传输通过 `singleAttempt(modelName, channelId)` 获取 `ChatCompletionAttempt`，拒绝流式和不匹配模型，固定一次渠道请求，关闭 Reactor Netty 自动连接重试。429、5xx、连接中断与超时均不切换渠道或重发。该能力尚未接入收费 HTTP 入口。加权路由、熔断和生产计费仍待后续增量。受控开发 HTTP 入口默认关闭，显式启用时使用独立请求头 Key，不创建租户账务。下列 SPI 示例描述后续完整模型，当前签名以 common 源码为准。
+当前异步传输位于 core，通过 common SPI 调用 codec。路由为启动时不可变快照与有界的顺序 Fallback，连接池默认 128、等待队列 256，最多 3 次上游尝试。首个可见文本前最多暂存 32 个元数据事件，空文本不累积。首字等待不被角色或 usage 事件延长，空闲与总时长超时独立，取消向上游传播，发出首个内容事件后不再 Fallback。SSE 字节分帧与缓冲释放使用 Spring WebFlux 的有界实现。固定收费传输通过 `singleAttempt(modelName, channelId)` 获取 `ChatCompletionAttempt`，拒绝流式和不匹配模型，固定一次渠道请求，关闭 Reactor Netty 自动连接重试。429、5xx、连接中断与超时均不切换渠道或重发。该能力是非流式收费 HTTP 唯一允许的传输。加权路由、熔断和生产计费仍待后续增量。受控开发 HTTP 入口默认关闭，显式启用时使用独立请求头 Key，不创建租户账务。下列 SPI 示例描述后续完整模型，当前签名以 common 源码为准。
 
 ```java
 public interface ProtocolCodec {
@@ -557,7 +557,7 @@ stateDiagram-v2
 
 ### 7.1 Virtual Key 体系
 
-ADR-0015 的独立实现位于 `penstock-governance`，V5 迁移建立 `identity` 命名空间，不自动接入 HTTP 或计费。开发入口仍使用未计费开发 Key。
+ADR-0015 的独立实现位于 `penstock-governance`，V5 迁移建立 `identity` 命名空间，仅在显式开启收费入口时用于模型调用鉴权。开发入口仍使用未计费开发 Key。
 
 - 格式使用 `sk-pen-<16 位小写十六进制随机前缀>_<64 位小写十六进制随机密钥>`，分别由 8 字节和 32 字节 SecureRandom 生成。明文只在创建结果返回，数据库不支持找回。
 - 摘要存储为 SHA-256(完整 Key 的 UTF-8 字节 + pepper 字节)，pepper 长度 32–1024 字节，仅从构造参数注入并防御性复制。校验采用 MessageDigest.isEqual。
@@ -569,7 +569,7 @@ ADR-0015 的独立实现位于 `penstock-governance`，V5 迁移建立 `identity
 
 ### 7.2 分布式双维限流（RPM / TPM）
 
-ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配 HTTP 或收费。下面的实际限流约束覆盖本节旧秒桶边界和可选 fail-open 草案。
+ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，按 §7.2.2 接入可选非流式收费入口。下面的实际限流约束覆盖本节旧秒桶边界和可选 fail-open 草案。
 
 - 每个 `(tenantId, keyId, rpm/tpm)` 一个 Redis Hash，使用 Redis TIME 的秒字段。为避免滚动 60 秒窗口提前放行，保留 now-60 到 now 最多 61 桶，起始秒加 61 秒时过期，最多多限制约一秒。成功准入刷新 120 秒 TTL，拒绝不计数或刷新 TTL。
 - RPM 每次准入增加 1，TPM 按可信预留 Token 数增加，后续账务失败、取消或用量低于预留不退款。两个步骤独立原子执行，与 PostgreSQL 财务事务没有跨库原子保证。
@@ -581,7 +581,7 @@ ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配
 
 #### 7.2.1 可信限额如何接入收费编排
 
-阶段 A 已实现内部非流式接入，关联 FR-3.1、FR-3.3、FR-3.4、FR-3.7。`BilledCompletionService` 每次订阅持久鉴权一次，复用鉴权结果调用 `RedisRateLimiter`，数据库在 `prepare` 和 `dispatch` 复查权限。不开放收费 HTTP、收费限流 `Retry-After`、流式收费或动态策略发布。
+阶段 A 已实现内部非流式接入，关联 FR-3.1、FR-3.3、FR-3.4、FR-3.7。`BilledCompletionService` 每次订阅持久鉴权一次，复用鉴权结果调用 `RedisRateLimiter`，数据库在 `prepare` 和 `dispatch` 复查权限。可选收费 HTTP 入口返回本地限流的 `Retry-After`，不开放流式收费或动态策略发布。
 
 1. **确定身份与限额**。用鉴权结果中的 `(tenantId, keyId)` 查服务端 `KeyRatePolicies` 只读快照（最多 4096 条）。首期按 Key 明确配置 RPM/TPM，沿用 §7.2 范围。无匹配、重复、越界或策略读取失败时拒绝，禁止回落到无限额度。请求头、模型别名和客户端分组不能提供或抬高限额。
 2. **先检查 RPM**。通过后取得固定 `CompletionBillingRoute`。检查输出上限和目标编码能力。渠道、价格版本及输入输出单价在构造路由时校验，缺价拒绝，显式零价允许。校验失败不进入 TPM 或预扣。
@@ -590,7 +590,7 @@ ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配
 
 #### 7.2.2 收费入口的模块边界
 
-[ADR-0019](./adr/0019-billed-http-boundary.md) 定义待装配的 `BilledChatCompletion` SPI。core 负责解析协议、校验单个收费请求号及输出安全错误，bootstrap 将 JDK Flow 边界适配到 governance，后者保留身份校验和事务所有权。`GatewayException` 可携带本地 RPM/TPM 等待秒数，不包含存储异常、凭据或上游响应。收费请求号不是追踪 ID，冲突不回放、不重发。详见 [API 契约](./04-api-design.md#收费请求契约)。
+[ADR-0019](./adr/0019-billed-http-boundary.md) 定义 `BilledChatCompletion` SPI。`BilledChatRoutes` 仅接受业务端口的两个非流式文本 POST，单次订阅、传递取消。`BilledGatewayConfiguration` 复用 `penstock.gateway.models` 启动快照，每模型恰好一个渠道，按模型与渠道精确绑定 `penstock.billing.prices`，由 `singleAttempt` 创建无重试传输。运行角色及资源上限见[运维 §3.12](./06-deployment-operations.md#312-非流式收费入口)。core 负责解析协议、校验单个收费请求号及输出安全错误，bootstrap 将 JDK Flow 边界适配到 governance，后者保留身份校验和事务所有权。`GatewayException` 可携带本地 RPM/TPM 等待秒数，不包含存储异常、凭据或上游响应。收费请求号不是追踪 ID，冲突不回放、不重发。详见 [API 契约](./04-api-design.md#收费请求契约)。
 
 ### 7.3 持久预扣与结算状态机
 
@@ -600,7 +600,7 @@ ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配
 
 同租户账户锁保护余额、冻结额与追加事件的原子一致性。预扣检查 `balance_micros - held_micros`，结算仅使用不可变价格和已持久化的最终计数。累计用量最多 4096 个连续检查点，不回退、不补零、不超过已冻结的输入与输出上限。超出上限的真实用量需进入不确定处理，当前不会自动负余额扣费。每次事务要求主库、fsync、full_page_writes 和 synchronous_commit=on。完整边界、脚本位置及实测范围见数据模型 §2.0 和运维 §3.7。
 
-ADR-0016 的 `BilledCompletionService` 将持久鉴权、V6 调用绑定、固定渠道 `ChatCompletionAttempt` 和结算串联为内部非流式组件。prepare 同事务保存租户、请求号、订阅所有者、Key 版本、协议、模型、渠道及价格版本，dispatch 在账户锁内重新校验凭据。相同请求号不再次调用上游，不同订阅不能清理在途所有者的请求。输入按配置 Token 上限预扣，完整 usage 必须在上限内，最终检查点与结算完成后才返回响应。上游异常、取消或缺失 usage 保留不确定冻结额，清理失败由过期恢复兜底（内部恢复方法，未自动装配周期调度）。组件不自动装配，HTTP 和流式收费仍未开放。
+ADR-0016 的 `BilledCompletionService` 将持久鉴权、V6 调用绑定、固定渠道 `ChatCompletionAttempt` 和结算串联为内部非流式组件。prepare 同事务保存租户、请求号、订阅所有者、Key 版本、协议、模型、渠道及价格版本，dispatch 在账户锁内重新校验凭据。相同请求号不再次调用上游，不同订阅不能清理在途所有者的请求。输入按配置 Token 上限预扣，完整 usage 必须在上限内，最终检查点与结算完成后才返回响应。上游异常、取消或缺失 usage 保留不确定冻结额，清理失败由过期恢复兜底（内部恢复方法，未自动装配周期调度）。非流式 HTTP 由 `penstock.gateway.billed-enabled` 显式开启，默认关闭，与开发模式互斥。
 
 以下是已被 ADR-0012 取代的旧 Redis 状态图，仅作历史记录，不是当前架构。
 
@@ -958,7 +958,7 @@ sequenceDiagram
 ### 12.4 健康检查
 
 - `GET /actuator/health/liveness`：进程存活。
-- `GET /actuator/health/readiness`：配置快照已加载 + Redis 可用（限流设计，组件尚未装配）；PostgreSQL 作为权威账务不可用时收费调用必须 fail-closed（拒绝且不调用上游），当前收费入口尚未装配；控制面相关端点返回 503。
+- `GET /actuator/health/readiness`：应用就绪状态，不验证收费所需的 PostgreSQL 授权或 Redis 连通性。两者不可用时收费调用拒绝，不调用上游；不能只看探针判断收费是否可用。
 - 优雅停机期间 readiness 立即置为 `OUT_OF_SERVICE`。
 
 ---
@@ -971,9 +971,9 @@ sequenceDiagram
 | 上游流中途断开/Idle 超时（提交后） | 流错误/超时 | 不重试；按已下发文本结算；尽量发协议错误事件 | 流中断，已产生费用 | 自动 |
 | 客户端断开 | `doOnCancel`/`doFinally` | 取消上游、释放 DataBuffer、结算已下发用量 | — | 自动 |
 | 全部渠道熔断 | 路由无候选 | 直接返回 `503 UPSTREAM_UNAVAILABLE`，不预扣 | 503 | 熔断计时后半开探测 |
-| Redis 不可用 | 调用异常/超时 | 限流组件（ADR-0017）按 fail-closed 拒绝，不提供 fail-open；Redis 只保存临时限流状态，不是账务依赖。限流组件尚未装配，未收费开发入口不受影响 | 限流启用后 `503 DEPENDENCY_UNAVAILABLE` | Redis 恢复后自动 |
+| Redis 不可用 | 调用异常/超时 | 限流组件（ADR-0017）按 fail-closed 拒绝，不提供 fail-open；Redis 只保存临时限流状态，不是账务依赖。限流仅在收费模式装配，未收费开发入口不受影响 | 限流启用后 `503 DEPENDENCY_UNAVAILABLE` | Redis 恢复后重启收费网关 |
 | Redis 重启丢失数据 | 健康检查 | Redis 只保存临时限流状态，丢失计数会缩短限流保护，不影响 PostgreSQL 权威账务；不得以 Redis 重建余额 | 无账务影响 | 从 AOF/副本恢复 |
-| PostgreSQL 不可用 | 健康检查/写入失败 | PostgreSQL 是权威账务，收费调用 fail-closed：拒绝且不调用上游，不得放行后补账；控制面写操作失败。当前收费入口尚未装配，未收费开发入口不受影响 | 收费调用 `503 DEPENDENCY_UNAVAILABLE`；控制台只读/报错 | PG 恢复后先核对数据库与迁移/授权状态 |
+| PostgreSQL 不可用 | 健康检查/写入失败 | PostgreSQL 是权威账务，收费调用 fail-closed：拒绝且不调用上游，不得放行后补账；控制面写操作失败。收费入口默认关闭，未收费开发入口不受影响 | 收费调用 `503 DEPENDENCY_UNAVAILABLE`；控制台只读/报错 | PG 恢复后先核对数据库与迁移/授权状态 |
 | Ledger Stream 积压（已废止旧设计） | — | ADR-0012 已取消 Redis Stream 账单缓冲，当前无此队列或指标；账务写入以 PostgreSQL 为准 | — | — |
 | Pub/Sub 消息丢失 | 周期 epoch 对账 | 60s 内全量重新加载配置 | 最长 60s 配置陈旧 | 自动 |
 | 语义缓存 embedding 失败 | 超时/异常 | fail-open 跳过缓存 | 无 | 自动 |

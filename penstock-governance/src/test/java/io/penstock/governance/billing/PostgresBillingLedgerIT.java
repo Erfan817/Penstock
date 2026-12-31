@@ -603,7 +603,7 @@ class PostgresBillingLedgerIT {
             gatewayError(operation, GatewayErrorCode.UPSTREAM_UNAVAILABLE);
             assertThat(upstream.a).hasValue(1);
             assertThat(upstream.b).hasValue(0);
-            gatewayError(operation, GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+            gatewayError(operation, GatewayErrorCode.BILLING_REQUEST_CONFLICT);
             assertThat(upstream.a).hasValue(1);
             assertThat(upstream.b).hasValue(0);
             assertThat(ledger.request(first.tenantId(), id).block().state()).isEqualTo(BillingReservation.State.UNKNOWN);
@@ -646,7 +646,7 @@ class PostgresBillingLedgerIT {
             assertThat(runtimeLedger.request(tenant,requestId).block().state()).isEqualTo(BillingReservation.State.SETTLED);
             assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant,92,0));
             gatewayError(service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()),
-                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                    io.penstock.common.error.GatewayErrorCode.BILLING_REQUEST_CONFLICT);
             assertThat(calls).hasValue(1);
         }
         invariant(tenant);
@@ -724,7 +724,7 @@ class PostgresBillingLedgerIT {
             try {
                 assertThat(started.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
                 gatewayError(service.complete(issued.plainKey(),io.penstock.common.chat.Protocol.OPENAI,requestId,billingChat()),
-                        io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                        io.penstock.common.error.GatewayErrorCode.BILLING_REQUEST_CONFLICT);
                 assertThat(runtimeLedger.request(tenant,requestId).block().state()).isEqualTo(BillingReservation.State.DISPATCHED);
                 assertThat(calls).hasValue(1);
             } finally { subscription.dispose(); }
@@ -807,7 +807,7 @@ class PostgresBillingLedgerIT {
             assertThat(runtimeLedger.request(tenant, requestId).block().state()).isEqualTo(BillingReservation.State.RELEASED);
             assertThat(runtimeLedger.account(tenant).block()).isEqualTo(new BillingAccount(tenant, 100, 0));
             gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
-                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                    io.penstock.common.error.GatewayErrorCode.BILLING_REQUEST_CONFLICT);
             assertThat(calls).hasValue(0);
             assertThat(count(tenant, "kind='RELEASE'")).isEqualTo(1);
         }
@@ -839,7 +839,7 @@ class PostgresBillingLedgerIT {
             newLedger("test_operator", OPERATOR_PASSWORD).recoverExpired(256).collectList().block();
             assertThat(runtimeLedger.request(tenant, requestId).block().state()).isEqualTo(BillingReservation.State.UNKNOWN);
             gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
-                    io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                    io.penstock.common.error.GatewayErrorCode.BILLING_REQUEST_CONFLICT);
             assertThat(calls).hasValue(0);
             assertThat(count(tenant, "kind='DISPATCH'")).isEqualTo(1);
             assertThat(count(tenant, "kind='UNKNOWN'")).isEqualTo(1);
@@ -902,7 +902,7 @@ class PostgresBillingLedgerIT {
                 assertThat(count(tenant, "kind='SETTLE'")).isEqualTo(1);
                 assertThat(count(tenant, "kind='CHECKPOINT'")).isEqualTo(1);
                 gatewayError(service.complete(issued.plainKey(), io.penstock.common.chat.Protocol.OPENAI, requestId, billingChat()),
-                        io.penstock.common.error.GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
+                        io.penstock.common.error.GatewayErrorCode.BILLING_REQUEST_CONFLICT);
                 assertThat(calls).hasValue(1);
             }
             invariant(tenant);

@@ -4,6 +4,7 @@ penstock:
     origin: ${PENSTOCK_ADMIN_ORIGIN:}
     accounts: ${PENSTOCK_ADMIN_ACCOUNTS:}
   gateway:
+    billed-enabled: ${PENSTOCK_BILLED_GATEWAY_ENABLED:false}
     development-enabled: ${PENSTOCK_DEVELOPMENT_GATEWAY_ENABLED:false}
     access-key: ${PENSTOCK_DEVELOPMENT_ACCESS_KEY:}
 

@@ -118,6 +118,15 @@ Redis 限流组件以真实 Redis 7 验证并发 RPM / TPM 准入不超限、拒
 
 ---
 
+### 2.8 最终 JAR 的非流式收费 HTTP
+
+`python -I scripts/smoke_billed.py` 需要 Docker、Python 3.12+ 和已打包的 JAR，独立 CI `billed HTTP integration` 不替代普通构建或 `billing-integration`。脚本只启动临时 PG16、Redis7、回环模拟上游和最终 JAR，运行角色没有表、开户、操作及恢复权限。计数从模拟上游收到 POST 时开始，不以 HTTP 状态推断是否派发。
+
+- 默认安全边界由 `smoke.py` 和 Boot 测试检查。收费模式复核管理监听拒绝、无模型列表、缺失/重复/非法请求号、协议、流式、请求体与输出上限、无效/禁用 Key、暂停租户、越权、缺策略、402、撤销结算授权和 Redis 断连，均无额外预扣或派发。单元测试另核对 UUID 版本与变体、限流秒数和只有 `prepare` 明确冲突才返回 409。
+- `BilledCatalogHttpTest` 用真实双监听和管理登录、模拟 Redis 连接验证：网关配置只有一个 bean，目录与收费传输使用同一逻辑模型和固定渠道。目录不展示价格、上游地址、物理模型或凭据，管理会话不能替代 Virtual Key。
+- 两协议真实 HTTP 共用固定上游；仅本地限流返回 `Retry-After`。等待上游时核对已提交 `DISPATCHED` 和冻结额，完成后核对最终检查点、余额和单条结算事件。验证并发同号、变更协议及参数重放、不同租户同号。客户端凭据和业务号不得传给上游。
+- 上游 429、断连、超时、无用量、超量及客户端关闭连接均只派发一次，保留 UNKNOWN 与冻结额。另用测试触发器模拟清理失败，由夹具推进租期后执行 `billing.recover`，验证未确认执行不退款。测试不证明进程宕机时清理必然成功、自动恢复、真实厂商行为或多副本 RPO。
+
 ## 3. 架构约束测试（ArchUnit）
 
 - `penstock-common` 不得依赖 Spring WebFlux、R2DBC、JDBC、Redis、Reactor Netty。
