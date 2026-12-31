@@ -1,6 +1,6 @@
 # MVP 增量交付与当前验证范围
 
-更新于 2026-12-26，关联 MVP、FR-1、FR-2、FR-3.4、FR-3.5 和 NFR-3。完整 MVP 尚未完成，M1 与 M2 尚未开始。
+更新于 2026-12-31，关联 MVP、FR-1、FR-2、FR-3.1、FR-3.3–3.5、FR-3.7 和 NFR-3。完整 MVP 尚未完成，M1 与 M2 尚未开始。
 
 后续开发阶段与验收条件见 [产品开发路线图](./11-fullstack-development-roadmap.md)。
 
@@ -112,11 +112,21 @@ ADR-0016 与 V6 将持久 Virtual Key、调用绑定、原子预扣、固定渠�
 
 ADR-0017 提供每租户 Key 的独立 RPM 检查和 TPM 预留，Lua 使用 Redis TIME 和有界秒桶，保守覆盖滚动 60 秒窗口，最多多限制约一秒。拒绝不计数或刷新 TTL，重试时间根据足量 Token 桶释放计算。每维最多 61 字段、TTL 120 秒，限额与增量最大 1,000,000,000,000。坏数据、超时和断连均拒绝放行，不重试，不重放断连命令，连接队列最多 256。
 
-RPM / TPM 与 PostgreSQL 财务事务独立，后续失败或取消不退回窗口用量。Redis 丢失计数可能缩短保护窗口，财务事实仍由 PostgreSQL 保存。组件不自动装配，不增加 HTTP 限流或实际 Retry-After 头，可信策略和收费编排接入待后续实现。
+RPM / TPM 与 PostgreSQL 财务事务独立，后续失败或取消不退回窗口用量。Redis 丢失计数可能缩短保护窗口，财务事实仍由 PostgreSQL 保存。该独立增量未自动装配，不增加 HTTP 限流或实际 Retry-After 头。后续内部接入见下节。
 
 全仓含真实存储共 513 项测试通过，无失败、错误或跳过，其中真实 PostgreSQL 30 项、Redis 8 项、限流单元测试 5 项。governance Java 行覆盖率为 345/349，即 98.9%。普通无容器构建、两个最终 JAR 冒烟、Gitleaks 工作区扫描和 Trivy HIGH/CRITICAL 扫描通过，最终 PARANOID 日志未出现泄漏报告。提交 `02a0ad7` 的[远程五项验收](https://github.com/Erfan817/Penstock/actions/runs/51536914106)已全部通过。
 
 首次真实测试因 Docker 未运行失败，启动后重跑通过。首次全仓架构检查拒绝构造时读取 classpath 脚本的 java.io 依赖，现将唯一 Lua 源内置为 Java 文本常量，未放宽架构门禁。秒桶保守边界和不自动重连由本增量明确选择，后续连接替换须由装配层负责。
+
+## 阶段 A：按 Key 的可信限额接入内部非流式收费
+
+`BilledCompletionService` 每次订阅持久鉴权一次，只用鉴权所得 `(tenantId, keyId)` 查服务端 `KeyRatePolicies` 只读快照。最多 4096 条，每维 0–1,000,000,000,000，零表示拒绝。重复或越界的配置无法构造；查不到策略或读取失败时拒绝请求，没有默认放行路径。路由在构造时校验渠道、价格版本和两项单价，缺价拒绝，显式零价有效。
+
+RPM 通过后才查固定路由，检查输出上限和编码能力。TPM 按 `inputTokenLimit + maxTokens` 准入，PostgreSQL 以相同的输入、输出计数预扣。已准入的窗口用量不因余额不足、取消或重放而退回。Redis 不加入账务事务，故障拒绝且不重试；限流拒绝分别返回 `RPM_LIMIT_EXCEEDED`、`TPM_LIMIT_EXCEEDED`。`prepare` 和 `dispatch` 仍在数据库复查权限，后者提交后才派发一次。
+
+真实 PostgreSQL 16、Redis 7 与回环模拟上游联合验证：缺策略、RPM/TPM 拒绝和 Redis 断连均无预扣或上游 POST。按[测试策略 §2.7](./07-testing-strategy.md#27-中转站场景回归)样例，TPM 计 1200，冻结 3 micros，换价后在途请求按原价结算 2 micros；新快照的零价请求仍计 TPM。上游 429 后保留 `UNKNOWN` 和冻结额，同租户同号重放不重发，其他租户同号不受影响。此处只验证内部编排，不包含收费 HTTP、`Retry-After` 响应头或流式收费。
+
+本地全仓普通构建 519 项测试通过；另运行 `-pl penstock-governance -am -Pbilling-integration clean verify`，common 38 项、governance 86 项通过（含 `PostgresBillingLedgerIT` 36 项与 `RedisRateLimiterIT` 8 项），两轮均无失败、错误或跳过。默认及开发网关八组合最终 JAR 冒烟通过。
 
 ## 尚未交付与故障边界
 
@@ -124,4 +134,4 @@ RPM / TPM 与 PostgreSQL 财务事务独立，后续失败或取消不退回窗�
 - SQL 迁移资源尚未由 bootstrap 自动执行，生产权限角色、连接池、备份恢复、账务扫描调度和人工 UNKNOWN 处置的鉴权管理入口需要后续装配。
 - 已验证的是持久目录完整的单主进程崩溃恢复，不承诺主库永久丢失、异步副本提升或全地域故障 RPO=0。
 - 上游执行、数据库和客户端接收不构成原子事务。必须继续验证调用前预扣与 DISPATCH、内容输出前持久检查点、正常结束前结算、取消及提交结果未知。
-- Redis 限流与调用主链路的装配、可信限额策略、高级路由、熔断、管理 API、配置发布、控制台、MCP、PII 与语义缓存仍待对应阶段实现。
+- 收费 HTTP 装配、限额策略动态发布、高级路由、熔断、管理 API、配置发布、控制台、MCP、PII 与语义缓存仍待对应阶段实现。
