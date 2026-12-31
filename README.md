@@ -4,7 +4,7 @@
 
 Penstock 位于业务应用、AI Agent 与异构大模型（OpenAI / Anthropic / Gemini / DeepSeek 等）及下游 MCP Server 之间，提供协议双向流式互转、四层智能路由、TTFT 感知高可用、分布式双维限流与两阶段预扣结算、MCP 统一聚合与 Tool ACL 治理、Prompt 护栏及 `pgvector` 多租户语义缓存。
 
-> 当前处于 **MVP 开发阶段**。M0 已通过本地与远程验收，双协议文本编解码和有界转发已交付。默认只开放探针与指标，可显式启用未计费的开发调用入口。生产鉴权计费、完整路由治理和控制台尚未交付，以下能力表描述产品目标。
+> 当前处于 **MVP 开发阶段**。M0 已通过本地与远程验收，双协议文本编解码和有界转发已交付。默认只开放探针与指标，可显式启用未计费的开发调用入口。控制台已接入可选的单实例管理登录，尚无业务管理页面。生产鉴权计费、完整路由治理尚未交付，以下能力表描述产品目标。
 
 ---
 
@@ -99,7 +99,7 @@ flowchart LR
 | `penstock-mcp` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | 模块骨架 |
 | `penstock-control` | 控制面 REST API、配置热更新广播、统计聚合 | 模块骨架 |
 | `penstock-bootstrap` | Spring Boot 启动入口、自动装配、可观测性暴露、E2E 测试 | 启动入口、探针、指标与安全边界测试已加入 |
-| `penstock-ui` | Vue 3 + TypeScript 管理控制台 | 规划中 |
+| `penstock-ui` | Vue 3 + TypeScript 管理控制台 | 登录、会话、角色导航和访问范围；[本地演示](#管理控制台) |
 
 编译期依赖规则：业务模块只允许依赖 `penstock-common`，模块间协作一律通过 `penstock-common` 中的 SPI 接口，由 `penstock-bootstrap` 在运行时装配（详见 `AGENT.md`）。
 
@@ -132,7 +132,31 @@ python -I scripts/smoke_gateway.py
 
 持久账务是独立组件，尚未接入收费入口。当前验证范围、真实 PostgreSQL 测试命令和故障边界见 [MVP 增量交付](./docs/10-mvp-progress.md)。
 
-`penstock-ui` 尚未创建，控制台属于 M1。可选依赖服务的启动方式、安全边界与工程进度见 [部署手册](./docs/06-deployment-operations.md) 和 [M0 工程说明](./docs/09-development-baseline.md)。
+### 管理控制台
+
+`penstock-ui` 使用 Vue 3、TypeScript、Vite、Vue Router、Pinia 和 Naive UI。只接入[单实例管理认证](./docs/04-api-design.md#51-认证与权限)，不依赖 PostgreSQL、Redis 或模型密钥。业务大盘、渠道和计费页面尚未接入。
+
+先运行上面的 `clean verify` 生成 JAR，无需另起服务。安装 Node.js **24.16.0**（见 `.nvmrc`）、npm **11.13.0**，确保 JDK 21 的 `java`、`keytool` 在 PATH 中。以下命令在仓库根目录开始：
+
+```bash
+cd penstock-ui
+npm ci
+npm run build       # 从 ../penstock-control/openapi.json 生成类型并输出 dist/
+npm run typecheck   # 重新生成类型，执行 vue-tsc --noEmit
+npm run lint
+npm test
+npx playwright install chromium  # 首次安装浏览器；已有 Chrome 时见下方
+npm run test:e2e    # 自动启动 JAR，以两个临时账号跑真实 HTTPS 浏览器旅程
+npm run demo        # 交互演示，需要带图形界面的本地终端
+```
+
+已有 Chrome 可跳过浏览器下载，在当前终端设置 `PLAYWRIGHT_CHANNEL=chrome`（PowerShell：`$env:PLAYWRIGHT_CHANNEL='chrome'`；Bash：`export PLAYWRIGHT_CHANNEL=chrome`）。`npm run generate` 可单独运行 `@hey-api/openapi-ts`，`src/api/generated/` 随构建生成，不提交。
+
+1. 演示时按终端提示为 `demo-admin`、`demo-owner` 分别输入不同的临时密码（不回显，不使用真实凭据）。自动化测试改用随机密码。脚本使用 Node 内置 Argon2id 和独立随机盐，仅将哈希账号目录传入 JAR。
+2. 在自动打开的独立窗口登录。查看角色与到期时间，切换主题、折叠导航、刷新，再退出并换账号。管理员可查看平台范围；租户负责人只能查看自己的租户 UUID，直接访问 `/platform` 显示 403。选择「重新检查会话」不会续期。关闭窗口结束演示。
+3. 脚本只监听本机随机端口，用一次性证书提供 `dist/` 和同源认证代理，保留浏览器的 `Origin`、Cookie 和 CSRF 校验。仅本次启动的浏览器为该证书公钥设置例外，不更改系统信任或常用浏览器配置。请勿在共享主机上运行或对外开放演示端口。
+
+正式部署须自行提供受信任的独立 HTTPS 站点、前端路由回退和不缓存的同源反向代理，管理 API 不得回退到 HTML。按[运维手册 §3.11](./docs/06-deployment-operations.md#311-单实例管理登录)启用服务端认证；不部署本地演示脚本，前端不能替代服务端授权。
 
 ---
 

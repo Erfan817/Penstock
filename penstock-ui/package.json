@@ -1,0 +1,42 @@
+{
+  "name": "penstock-ui",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "24.16.0", "npm": "11.13.0" },
+  "packageManager": "npm@11.13.0",
+  "scripts": {
+    "generate": "openapi-ts -i ../penstock-control/openapi.json -o src/api/generated -p @hey-api/typescript",
+    "build": "npm run generate && vite build",
+    "typecheck": "npm run generate && vue-tsc --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run",
+    "demo": "npm run build && node scripts/demo.mjs",
+    "test:e2e": "npm run build && node scripts/demo.mjs --test"
+  },
+  "dependencies": {
+    "naive-ui": "2.45.3",
+    "pinia": "3.0.4",
+    "vue": "3.5.48",
+    "vue-router": "4.6.5"
+  },
+  "overrides": {
+    "@hey-api/shared": { "cross-spawn": "7.1.2", "semver": "7.8.6" },
+    "@hey-api/json-schema-ref-parser": { "js-yaml": "4.3.3" }
+  },
+  "devDependencies": {
+    "globals": "17.15.1",
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.5",
+    "@vitejs/plugin-vue": "6.1.2",
+    "eslint": "10.17.0",
+    "eslint-plugin-vue": "10.14.0",
+    "@hey-api/openapi-ts": "0.99.0",
+    "playwright": "1.66.1",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.79.0",
+    "vite": "8.4.6",
+    "vitest": "5.1.2",
+    "vue-eslint-parser": "10.5.1",
+    "vue-tsc": "3.4.5"
+  }
+}
