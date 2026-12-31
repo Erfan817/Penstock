@@ -139,7 +139,7 @@ public final class AdminAuthController {
                 .sameSite("Lax").path("/").maxAge(age).build());
     }
 
-    private static <T> Success<T> success(ServerWebExchange exchange, T data) {
+    static <T> Success<T> success(ServerWebExchange exchange, T data) {
         return new Success<>("OK", "success", data, UUID.fromString(exchange.getResponse().getHeaders().getFirst("x-request-id")));
     }
 }
