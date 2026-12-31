@@ -87,7 +87,8 @@ public final class BilledCompletionService implements AutoCloseable {
 
     private static Mono<Void> admit(Mono<RateLimitDecision> decision, GatewayErrorCode rejected) {
         return decision.switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE)))
-                .flatMap(result -> result.allowed() ? Mono.empty() : Mono.error(new GatewayException(rejected)));
+                .flatMap(result -> result.allowed() ? Mono.empty()
+                        : Mono.error(GatewayException.rateLimited(rejected, result.retryAfterSeconds())));
     }
 
     private Mono<ChatResponse> validateAndReserve(VirtualKeyIdentity identity, KeyRatePolicies.Policy policy,
@@ -117,7 +118,9 @@ public final class BilledCompletionService implements AutoCloseable {
                 owner -> prepare(tenant, requestId, owner, identity.keyId(), identity.version(), protocol, request, route, digest)
                         .then(dispatch(tenant, requestId, owner))
                         .then(Mono.defer(() -> JdkFlowAdapter.flowPublisherToFlux(route.attempt().complete(request))
-                                .single().timeout(invocationTimeout)))
+                                .single().timeout(invocationTimeout)
+                                .onErrorMap(java.util.concurrent.TimeoutException.class,
+                                        timeout -> new GatewayException(GatewayErrorCode.UPSTREAM_TIMEOUT))))
                         .flatMap(response -> persistAndSettle(tenant, requestId, request, route, response)),
                 owner -> Mono.empty(),
                 (owner, failure) -> abort(tenant, requestId, owner).onErrorResume(cleanup -> Mono.empty()),
@@ -136,13 +139,14 @@ public final class BilledCompletionService implements AutoCloseable {
 
     private Mono<Void> prepare(UUID tenant, UUID requestId, UUID owner, UUID keyId, long version, Protocol protocol,
             ChatRequest request, CompletionBillingRoute route, String fingerprint) {
-        return Mono.defer(() -> database.sql("SELECT billing.prepare_invocation(:tenant,:request,:owner,:key,:version,:model,:protocol,:channel,:pricing,:fingerprint,:input,:output,:ip,:op,:lease)")
+        return Mono.defer(() -> database.sql("SELECT billing.prepare_invocation(:tenant,:request,:owner,:key,:version,:model,:protocol,:channel,:pricing,:fingerprint,:input,:output,:ip,:op,:lease) AS ok")
                 .bind("tenant", tenant).bind("request", requestId).bind("owner", owner).bind("key", keyId).bind("version", version)
                 .bind("model", request.model()).bind("protocol", protocol.name()).bind("channel", route.channelId())
                 .bind("pricing", route.pricingVersion()).bind("fingerprint", fingerprint).bind("input", route.inputTokenLimit())
                 .bind("output", (long) request.maxTokens()).bind("ip", route.inputPrice()).bind("op", route.outputPrice())
-                .bind("lease", leaseSeconds).fetch().one().switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE)))
-                .then()).timeout(DATABASE_TIMEOUT);
+                .bind("lease", leaseSeconds).fetch().one().filter(row -> Boolean.TRUE.equals(row.get("ok")))
+                .switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE)))
+                .then()).timeout(DATABASE_TIMEOUT).onErrorMap(error -> safe(error, true));
     }
 
     private Mono<Void> dispatch(UUID tenant, UUID request, UUID owner) {
@@ -154,8 +158,9 @@ public final class BilledCompletionService implements AutoCloseable {
     }
 
     private Mono<Void> ownedTransition(String function, UUID tenant, UUID request, UUID owner) {
-        return Mono.defer(() -> database.sql("SELECT billing." + function + "(:tenant,:request,:owner)")
+        return Mono.defer(() -> database.sql("SELECT billing." + function + "(:tenant,:request,:owner) AS ok")
                 .bind("tenant", tenant).bind("request", request).bind("owner", owner).fetch().one()
+                .filter(row -> Boolean.TRUE.equals(row.get("ok")))
                 .switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE))).then())
                 .timeout(DATABASE_TIMEOUT);
     }
@@ -196,6 +201,10 @@ public final class BilledCompletionService implements AutoCloseable {
     }
 
     private static GatewayException safe(Throwable error) {
+        return safe(error, false);
+    }
+
+    private static GatewayException safe(Throwable error, boolean preparing) {
         if (error instanceof GatewayException gateway) { return gateway; }
         if (error instanceof BillingException billing && billing.code() == BillingException.Code.QUOTA) {
             return new GatewayException(GatewayErrorCode.QUOTA_EXHAUSTED);
@@ -203,13 +212,16 @@ public final class BilledCompletionService implements AutoCloseable {
         Throwable cause = error;
         for (int i = 0; i < 12 && cause != null; i++, cause = cause.getCause()) {
             if (cause instanceof io.r2dbc.spi.R2dbcException driver && "P0001".equals(driver.getSqlState())) {
+                // The same signal from dispatch/cleanup does not establish an occupied request ID.
+                if (preparing && "BILLING_CONFLICT".equals(driver.getMessage())) {
+                    return new GatewayException(GatewayErrorCode.BILLING_REQUEST_CONFLICT);
+                }
                 for (var code : List.of(GatewayErrorCode.AUTHENTICATION_FAILED, GatewayErrorCode.KEY_DISABLED,
                         GatewayErrorCode.KEY_EXPIRED, GatewayErrorCode.PERMISSION_DENIED)) {
                     if (("GATEWAY_" + code.name()).equals(driver.getMessage())) { return new GatewayException(code); }
                 }
                 if ("BILLING_QUOTA".equals(driver.getMessage())) { return new GatewayException(GatewayErrorCode.QUOTA_EXHAUSTED); }
             }
-            if (cause instanceof java.util.concurrent.TimeoutException) { return new GatewayException(GatewayErrorCode.UPSTREAM_TIMEOUT); }
         }
         return new GatewayException(GatewayErrorCode.DEPENDENCY_UNAVAILABLE);
     }

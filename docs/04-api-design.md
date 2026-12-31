@@ -7,7 +7,7 @@
 
 ## 1. 通用约定
 
-默认关闭业务调用入口，仅 GET `/actuator/health`、`/actuator/health/liveness`、`/actuator/health/readiness` 及独立管理监听的 `/actuator/prometheus` 可公开读取。开发网关和 §5 的单实例管理登录须分别显式启用。生产模型鉴权与租户收费尚未装配到 HTTP。部署边界见运维手册 §3.5、§3.6、§3.11。
+默认关闭业务调用入口，仅 GET `/actuator/health`、`/actuator/health/liveness`、`/actuator/health/readiness` 及独立管理监听的 `/actuator/prometheus` 可公开读取。开发网关和 §5 的单实例管理登录须分别显式启用。可选非流式收费入口与开发模式互斥。部署边界见运维手册 §3.5、§3.6、§3.11、§3.12。
 
 - 数据面端点协议格式尽量与对应厂商原生 API 保持兼容，便于现有 SDK 直接接入；网关特有错误码通过协议错误体中的 `code` 字段与响应头 `x-penstock-error-code` 暴露。
 - 请求/响应编码：`application/json; charset=utf-8`；流式为 `text/event-stream`。
@@ -33,15 +33,17 @@
 
 ### 收费请求契约
 
-以下是 [ADR-0019](./adr/0019-billed-http-boundary.md) 的目标契约，尚未装配。收费模式须显式启用，与开发模式互斥。仅接受 `POST /v1/chat/completions` 和 `POST /v1/messages` 的非流式文本请求，使用对应协议的持久 Virtual Key。`stream: true` 返回 `400 UNSUPPORTED_CONVERSION`。
+[ADR-0019](./adr/0019-billed-http-boundary.md) 的非流式入口仅在业务监听提供。收费模式须显式启用，与开发模式互斥。仅接受 `POST /v1/chat/completions` 和 `POST /v1/messages` 的非流式文本请求，OpenAI 使用单个 `Authorization: Bearer <Virtual Key>`，Anthropic 使用单个 `x-api-key` 与 `anthropic-version: 2023-06-01`。不读取管理会话、查询参数、客户端租户或限额声明。`stream: true` 返回 `400 UNSUPPORTED_CONVERSION`。
 
 - 每个新操作由客户端生成随机 UUIDv4，使用单个 `Idempotency-Key` 头（小写、带连字符的标准形式）。缺失、重复或格式不符返回 `400 INVALID_REQUEST`。重试复用原值，不能用 `x-request-id` 或 `traceparent` 代替。
 - 每次尝试独立鉴权和限流。准入后若同租户请求号已持久占用，即使参数不同也返回 `409 BILLING_REQUEST_CONFLICT`，不重发、不回放、不披露原请求状态。预扣前被拒绝不会占号。超时、断线或冲突均不能据此判定是否扣费；换号是新操作。未提供请求状态查询。
-- 本地 RPM/TPM 超限返回 `429` 和 `Retry-After`（Redis 计算的整秒数，1–61）。单次预留超过策略上限时需调整请求，等待本身不能保证放行。余额不足返回 `402`，依赖故障拒绝。已派发后不切换上游；无完整可信用量时不返回成功。
+- 本地 RPM/TPM 超限返回 `429` 和 `Retry-After`（Redis 计算的整秒数，1–61）。单次预留超过策略上限时需调整请求，等待本身不能保证放行。余额不足返回 `402`，依赖故障拒绝。已派发后不重试、不切换上游；无完整可信用量时不返回成功。上游 429 映射为 `503 UPSTREAM_UNAVAILABLE`，不转发其头或错误正文。
 
 ---
 
 ## 2. 数据面端点
+
+下表包括目标能力。当前收费入口只开放上述两个 POST，不支持流式或 `/v1/models`。
 
 ### 2.1 OpenAI 兼容
 
@@ -100,7 +102,7 @@
 | `PAYLOAD_TOO_LARGE` | 413 | Payload too large | 请求体或 SSE 行超限 |
 | `RPM_LIMIT_EXCEEDED` | 429 | RPM limit exceeded | RPM 超限 |
 | `TPM_LIMIT_EXCEEDED` | 429 | TPM limit exceeded | TPM 超限 |
-| `UPSTREAM_REJECTED` | 400 / 502 | Upstream rejected request | 上游返回不可重试的 4xx（透传原因摘要） |
+| `UPSTREAM_REJECTED` | 400 / 502 | Upstream rejected request | 上游返回不可重试的 4xx（不透传正文） |
 | `UPSTREAM_ERROR` | 502 | Upstream error | 上游返回 5xx 且全部重试失败 |
 | `UPSTREAM_UNAVAILABLE` | 503 | No healthy upstream channel | 无可用渠道 / 全部 Fallback 失败 |
 | `UPSTREAM_TIMEOUT` | 504 | Upstream timeout | 全部候选均超时 |

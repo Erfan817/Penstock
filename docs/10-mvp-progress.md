@@ -128,6 +128,12 @@ RPM 通过后才查固定路由，检查输出上限和编码能力。TPM 按 `i
 
 本地全仓普通构建 519 项测试通过；另运行 `-pl penstock-governance -am -Pbilling-integration clean verify`，common 38 项、governance 86 项通过（含 `PostgresBillingLedgerIT` 36 项与 `RedisRateLimiterIT` 8 项），两轮均无失败、错误或跳过。默认及开发网关八组合最终 JAR 冒烟通过。
 
+## 阶段 A：固定渠道非流式收费 HTTP
+
+`penstock.gateway.billed-enabled` 默认关闭，不能与开发入口共用。仅业务端口的两个文本 POST 通过持久 Virtual Key 和独立的 UUIDv4 业务号进入上述编排。按模型绑定唯一渠道及价格快照，按 Key 绑定限额，限流返回真实等待秒数；同租户 `prepare` 明确冲突返回 409，不回放响应。见[请求契约](./04-api-design.md#收费请求契约)和[运行前置](./06-deployment-operations.md#312-非流式收费入口)。
+
+`python -I scripts/smoke_billed.py` 以最终 JAR、PG16、Redis7、模拟上游和仅有六个函数权限的运行角色验证。无权限、超限、余额不足、Redis 断连均无派发；同租户同号并发与重放只派发一次。样例预扣 40 micros，完整用量 5/3，返回前结算 11 micros。上游 429、超时、断连、用量缺失或越界、客户端取消均保留 UNKNOWN 冻结额；清理失败时由过期恢复处理。该验证不涉及真实厂商或流式收费。
+
 ## 阶段 A–B：单实例管理登录与权限边界
 
 `penstock-control` 与 `penstock-bootstrap` 已提供独立于模型 Key 的登录、当前用户和登出 HTTP 链路（FR-6.1、FR-6.4），默认关闭。见 [API §5](./04-api-design.md#51-认证与权限)、[OpenAPI 快照](../penstock-control/openapi.json) 与[运维手册 §3.11](./06-deployment-operations.md#311-单实例管理登录)。测试时从 WebFlux 注解导出契约，与仓库快照及真实 HTTP 响应对照，生产 JAR 不开放文档端点。
@@ -136,8 +142,8 @@ RPM 通过后才查固定路由，检查输出上限和编码能力。TPM 按 `i
 
 ## 尚未交付与故障边界
 
-- 独立账务组件尚未接入 HTTP 模型调用、生产 Key、租户、价格配置和计量规则版本，不会在开发请求中扣费。
-- SQL 迁移资源尚未由 bootstrap 自动执行，生产权限角色、连接池、备份恢复、账务扫描调度和人工 UNKNOWN 处置的鉴权管理入口需要后续装配。
+- 下列待交付的收费 HTTP 装配仅指流式及多渠道收费。当前非流式只按启动快照派发一次，开发请求不扣费。
+- SQL 迁移与运行角色授权由部署方单独执行。备份恢复演练、账务扫描调度和人工 UNKNOWN 处置的鉴权管理入口需要后续交付。
 - 已验证的是持久目录完整的单主进程崩溃恢复，不承诺主库永久丢失、异步副本提升或全地域故障 RPO=0。
 - 上游执行、数据库和客户端接收不构成原子事务。必须继续验证调用前预扣与 DISPATCH、内容输出前持久检查点、正常结束前结算、取消及提交结果未知。
 - 管理会话与失败计数只在进程内，重启清空，不支持集群撤销。审计为结构化日志，未实现事务审计、持久账号、自动化管理 Token 或业务管理资源。

@@ -90,6 +90,11 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
 
     /** A fixed-channel attempt without application or Reactor Netty retries. */
     public ChatCompletionAttempt singleAttempt(String modelName, String channelId) {
+        return singleAttempt(modelName, channelId, reactor.core.scheduler.Schedulers.immediate());
+    }
+
+    /** The caller owns the bounded scheduler for the billed wire codecs. */
+    public ChatCompletionAttempt singleAttempt(String modelName, String channelId, reactor.core.scheduler.Scheduler codecsScheduler) {
         var model = routes.get(modelName);
         if (model == null) { throw new IllegalArgumentException("Unknown fixed model"); }
         var channel = model.channels().stream().filter(value -> value.id().equals(channelId)).findFirst()
@@ -107,7 +112,10 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
             public Flow.Publisher<ChatResponse> complete(ChatRequest request) {
                 return JdkFlowAdapter.publisherToFlowPublisher(Mono.defer(() -> {
                     checkFixedRequest(request, modelName);
-                    return completeOnce(request, channel).timeout(options.maxDuration()).onErrorMap(HttpChatGateway.this::mapFailure);
+                    return Mono.fromCallable(() -> codec.encodeRequest(request, channel.physicalModel()))
+                            .subscribeOn(codecsScheduler)
+                            .flatMap(payload -> completeOnce(channel, payload, codecsScheduler))
+                            .timeout(options.maxDuration()).onErrorMap(HttpChatGateway.this::mapFailure);
                 }).contextWrite(context -> io.penstock.core.http.RequestMetadataFilter.withMetadata(context, request.metadata())));
             }
         };
@@ -148,7 +156,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
                 }
                 return Mono.error(error);
             }
-            return completeOnce(request, channel, payload).onErrorResume(GatewayException.class, error -> {
+            return completeOnce(channel, payload, reactor.core.scheduler.Schedulers.immediate()).onErrorResume(GatewayException.class, error -> {
                 if (!retryable(error)) {
                     return Mono.error(error);
                 }
@@ -158,12 +166,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
         });
     }
 
-    private Mono<ChatResponse> completeOnce(ChatRequest request, UpstreamChannel channel) {
-        var codec = codecs.get(channel.protocol());
-        return Mono.defer(() -> completeOnce(request, channel, codec.encodeRequest(request, channel.physicalModel())));
-    }
-
-    private Mono<ChatResponse> completeOnce(ChatRequest request, UpstreamChannel channel, byte[] payload) {
+    private Mono<ChatResponse> completeOnce(UpstreamChannel channel, byte[] payload, reactor.core.scheduler.Scheduler scheduler) {
         var codec = codecs.get(channel.protocol());
         return Mono.defer(() -> {
             var statusFailure = new AtomicReference<GatewayException>();
@@ -177,7 +180,7 @@ public final class HttpChatGateway implements ChatGateway, AutoCloseable {
                         return response.bodyToMono(byte[].class)
                                 .switchIfEmpty(Mono.error(new GatewayException(GatewayErrorCode.PROTOCOL_CONVERSION_ERROR)))
                                 .onErrorMap(this::mapBodyReadFailure)
-                                .map(codec::decodeResponse);
+                                .publishOn(scheduler).map(codec::decodeResponse);
                     }).timeout(options.firstTokenTimeout())
                     .onErrorMap(error -> statusFailure.get() != null ? statusFailure.get() : mapFailure(error));
         });

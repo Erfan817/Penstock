@@ -4,7 +4,7 @@
 
 Penstock 位于业务应用、AI Agent 与异构大模型（OpenAI / Anthropic / Gemini / DeepSeek 等）及下游 MCP Server 之间，提供协议双向流式互转、四层智能路由、TTFT 感知高可用、分布式双维限流与两阶段预扣结算、MCP 统一聚合与 Tool ACL 治理、Prompt 护栏及 `pgvector` 多租户语义缓存。
 
-> 当前处于 **MVP 开发阶段**。M0 已通过本地与远程验收，双协议文本编解码和有界转发已交付。默认只开放探针与指标，可显式启用未计费的开发调用入口。控制台已接入可选的单实例管理登录，尚无业务管理页面。生产鉴权计费、完整路由治理尚未交付，以下能力表描述产品目标。
+> 当前处于 **MVP 开发阶段**。M0 已通过本地与远程验收，双协议文本编解码和有界转发已交付。默认只开放探针与指标，可显式启用未计费开发入口或固定渠道非流式收费入口，二者互斥。控制台已接入可选的单实例管理登录，尚无业务管理页面。生产鉴权计费、完整路由治理尚未交付，以下能力表描述产品目标。
 
 ---
 
@@ -15,7 +15,7 @@ Penstock 位于业务应用、AI Agent 与异构大模型（OpenAI / Anthropic /
 | 多协议统一接入 | OpenAI `/v1/chat/completions`、`/v1/embeddings`、`/v1/models`；Anthropic `/v1/messages`；Gemini `/v1beta/models/{model}:generateContent` / `:streamGenerateContent` |
 | 双向流式互转 | 任意入口协议 ↔ 任意上游厂商，支持 SSE、`tool_calls` / `function_calling`、多模态、思考链字段与 `usage` 映射 |
 | 四层路由与高可用 | `Category → Endpoint → Logical Model → Channel`，支持加权轮询 / 成本优先 / 延迟 EMA；TTFT 与 Chunk Idle 双超时、首字前跨厂商 Fallback、渠道级熔断 |
-| 鉴权、限流与计费 | Virtual Key（前缀 + 哈希）、Redis Lua 滑动窗口 RPM/TPM、两阶段 Reserve/Reconcile、账单事件缓冲与恢复（RPO/故障边界待 ADR 定稿） |
+| 鉴权、限流与计费 | Virtual Key（前缀 + 哈希）、Redis Lua 滑动窗口 RPM/TPM、两阶段 Reserve/Reconcile、PostgreSQL 权威事件与恢复（ADR-0012） |
 | MCP 统一治理 | `/mcp/{workspace}` 聚合多个下游 MCP Server、命名空间前缀、`tools/list` ACL 过滤、`tools/call` 限流/规则拦截/审计 |
 | 护栏与语义缓存 | Aho-Corasick 敏感词、PII 脱敏与流式还原；租户/模型/上下文/参数严格隔离的 `pgvector` 语义缓存与 SSE 回放 |
 | 控制面与可观测 | 配置热更新（版本化 + Pub/Sub + 定期对账）、Prometheus 指标、OTel Trace、管理控制台 |
@@ -36,11 +36,11 @@ flowchart LR
         direction TB
         DP["数据面<br/>Filter Pipeline · 协议编解码 · 路由 · Fallback<br/>MCP 代理 · 护栏 · 语义缓存"]
         CP["控制面<br/>/admin/api/v1/** · 配置 CRUD · 热更新广播 · 统计聚合"]
-        LEDGER["异步账单写入器<br/>Redis Stream → PostgreSQL 批量落库"]
+        LEDGER["持久账务<br/>PostgreSQL 事务与权威事件"]
     end
 
     subgraph Infra["基础设施"]
-        REDIS[("Redis<br/>Lua 限流/额度 · Pub/Sub · Stream")]
+        REDIS[("Redis<br/>Lua 限流 · Pub/Sub · Stream")]
         PG[("PostgreSQL 16 + pgvector<br/>配置 · 账单 · 审计 · 语义缓存")]
     end
 
@@ -95,7 +95,7 @@ flowchart LR
 | `penstock-common` | Canonical IR、SPI 接口、统一错误码、公共 DTO（零框架依赖） | 已建立模块、错误码及首个文本 IR / 协议 SPI 契约，其他能力待实现 |
 | `penstock-protocol` | OpenAI / Anthropic / Gemini 编解码与增量 SSE 状态机 | OpenAI / Anthropic 文本编解码及 SSE 已实现，其他能力待实现 |
 | `penstock-core` | 响应式 Filter Pipeline、四层路由、负载均衡、TTFT Fallback | 有界文本转发、顺序 Fallback、超时/取消与受控开发入口已实现，完整治理待实现 |
-| `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 开发 Key、独立持久 Virtual Key 与 PostgreSQL 账务组件已实现，限流及生产 HTTP / 收费接入待实现 |
+| `penstock-governance` | Virtual Key 鉴权、Redis Lua 限流、两阶段预扣结算、护栏、语义缓存 | 持久 Virtual Key、Redis 按 Key 限流与 PostgreSQL 账务已接入可选的非流式收费入口 |
 | `penstock-mcp` | MCP Streamable HTTP / SSE 代理、JSON-RPC 2.0 拦截、Tool ACL 与审计 | 模块骨架 |
 | `penstock-control` | 控制面 REST API、配置热更新广播、统计聚合 | 模块骨架 |
 | `penstock-bootstrap` | Spring Boot 启动入口、自动装配、可观测性暴露、E2E 测试 | 启动入口、探针、指标与安全边界测试已加入 |
@@ -130,7 +130,11 @@ Windows PowerShell 使用 `.\mvnw.cmd clean verify` 和 `curl.exe`。M0 不连�
 python -I scripts/smoke_gateway.py
 ```
 
-持久账务是独立组件，尚未接入收费入口。当前验证范围、真实 PostgreSQL 测试命令和故障边界见 [MVP 增量交付](./docs/10-mvp-progress.md)。
+### 非流式收费入口
+
+`penstock.gateway.billed-enabled` 默认关闭。显式启用后，只在业务监听接受 `POST /v1/chat/completions`、`POST /v1/messages` 的非流式文本。每次操作须有持久 Virtual Key 和单个小写 UUIDv4 `Idempotency-Key`。重试复用原号，准入后已占号返回 409，不重放响应。每模型只有一个固定渠道，不重试、不回退；派发后缺少完整用量时保留冻结额，不能根据超时或冲突推断扣款结果。
+
+先构建 JAR，再运行 `python -I scripts/smoke_billed.py`。脚本只使用 Docker 临时 PostgreSQL 16、Redis 7 和本机模拟上游，无需真实凭据。部署前必须单独执行迁移、最小授权和业务初始化，详见[运维手册 §3.12](./docs/06-deployment-operations.md#312-非流式收费入口)与[请求契约](./docs/04-api-design.md#收费请求契约)。不提供流式收费、自动对账调度或生产就绪保证。
 
 ### 管理控制台
 
@@ -165,7 +169,7 @@ npm run demo        # 交互演示，需要带图形界面的本地终端
 1. **契约先行**：Canonical IR 与 SPI 由 `penstock-common` 统一定义，变更必须评审并同步文档。
 2. **数据面零阻塞**：EventLoop 上禁止同步 DB、`.block()`、`Thread.sleep`、阻塞锁与同步文件 IO。
 3. **提交点不可逆**：一旦向客户端发出首个内容字节，绝不重试，只做断流结算与错误收敛。
-4. **额度与账单可审计**：预扣与结算幂等化；账单事件进入持久化缓冲并批量落库，具体故障恢复保证见账务 ADR。
+4. **额度与账单可审计**：预扣与结算幂等化；权威事件与对应财务变动在同一 PostgreSQL 事务提交，恢复边界见 ADR-0012。
 5. **故障显式化**：每一种依赖故障都有明确的降级策略、错误码与可观测信号，不静默失败。
 6. **安全默认**：最小权限、密钥不落明文、日志不记正文与密钥、默认拒绝 MCP 工具。
 

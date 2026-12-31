@@ -19,6 +19,14 @@ public final class RequestMetadataFilter implements WebFilter {
     private static final String TRACE_KEY = "penstock.traceparent";
     private static final String REQUEST_KEY = "penstock.requestId";
 
+    private final boolean development;
+
+    public RequestMetadataFilter() { this(true); }
+
+    private RequestMetadataFilter(boolean development) { this.development = development; }
+
+    public static RequestMetadataFilter billed() { return new RequestMetadataFilter(false); }
+
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
         var id = new UUID(((System.currentTimeMillis() & 0xffffffffffffL) << 16)
@@ -31,7 +39,7 @@ public final class RequestMetadataFilter implements WebFilter {
                 + "-" + (valid ? match.group(3) : "01");
         exchange.getResponse().getHeaders().set("x-request-id", id);
         exchange.getResponse().getHeaders().set("traceparent", trace);
-        exchange.getResponse().getHeaders().set("x-penstock-mode", "unbilled-development");
+        if (development) { exchange.getResponse().getHeaders().set("x-penstock-mode", "unbilled-development"); }
         exchange.getAttributes().put(REQUEST_KEY, id);
         return chain.filter(exchange).contextWrite(context -> context.put(REQUEST_KEY, id).put(TRACE_KEY, trace));
     }

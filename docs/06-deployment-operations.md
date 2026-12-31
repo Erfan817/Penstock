@@ -105,7 +105,7 @@ flowchart TB
 - 网关节点完全无状态：配置走 Caffeine L1 + 周期对账，MCP 会话在 Redis。持久账务以 PostgreSQL 为权威，Redis 不承载账务缓冲。
 - 控制面与数据面同进程（模块化单体），控制面数据库访问使用独立线程池。多节点管理 API 是目标；当前 §3.11 的本地会话仅限单实例，不满足无状态扩缩容。
 - Redis 采用 Sentinel/主从，开启 AOF；PostgreSQL 采用主从 + 每日全量备份 + WAL 归档。
-- 数据面限流设计使用 Redis（fail-closed，限流组件尚未装配）；PostgreSQL 是权威账务，不可用时收费调用必须 fail-closed（拒绝且不调用上游），不得放行后补账。当前收费入口尚未装配，未收费开发入口不受影响。
+- 数据面限流设计使用 Redis（fail-closed，仅收费入口装配限流）；PostgreSQL 是权威账务，不可用时收费调用必须 fail-closed（拒绝且不调用上游），不得放行后补账。收费入口须按 §3.12 显式启用，未收费开发入口不受影响。
 
 ### 2.2 Kubernetes 要点（后续补充清单）
 
@@ -207,7 +207,7 @@ M0 允许匿名 GET 健康探针，独立管理监听还允许 GET Prometheus。
 
 ### 3.6 显式启用未计费开发网关
 
-当前仅交付 MVP 文本链路增量，生产 Virtual Key、租户隔离、限流和持久账务尚未启用。默认 `PENSTOCK_DEVELOPMENT_GATEWAY_ENABLED=false`，业务路径仍拒绝访问。开发网关响应带 `x-penstock-mode: unbilled-development`，不能作为收费部署。
+本节的开发模式不启用持久 Virtual Key、租户隔离、限流和账务。默认 `PENSTOCK_DEVELOPMENT_GATEWAY_ENABLED=false`，业务路径仍拒绝访问。开发网关响应带 `x-penstock-mode: unbilled-development`，不能作为收费部署。
 
 先由密钥管理器或运行环境注入 `PENSTOCK_DEVELOPMENT_ACCESS_KEY`、`PENSTOCK_UPSTREAM_BASE_URL`、`PENSTOCK_UPSTREAM_MODEL` 和 `PENSTOCK_UPSTREAM_KEY`，再显式加载开发配置。访问 Key 要求 24–4096 字符，只读取专用请求头，不接受 Cookie、查询参数或 Basic。渠道 URL 仅接受不带用户信息、查询、片段或路径前缀的 HTTPS origin，HTTP 仅允许 localhost、127.0.0.1 与 ::1。不得将上游 Key 放入 URL。
 
@@ -235,13 +235,13 @@ java -jar penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar --spri
 
 ADR-0012 已将账务权威迁移至 PostgreSQL。§3.2 中 Redis 余额快照、预扣 TTL 和 Stream 财务持久化配置是旧草案，当前账务组件不读取这些配置，也不提供账务 FAIL_OPEN。
 
-当前 `PostgresBillingLedger` 是独立 R2DBC 组件，没有 Spring 自动装配、不读取业务密钥、不自动运行迁移，也没有收费 HTTP 入口。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V7，V7 使恢复扫描跳过其他事务占用的账户，保持账户后请求的锁序。真实测试使用 Flyway 验证历史升级、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
+当前 `PostgresBillingLedger` 是独立 R2DBC 组件，默认不装配、不读取业务密钥、不自动运行迁移。可选非流式入口见 §3.12。迁移资源位于 `penstock-governance/src/main/resources/db/billing/V1__durable_billing.sql`，后续由受控迁移步骤安装。迁移目录包含 V1–V7，V7 使恢复扫描跳过其他事务占用的账户，保持账户后请求的锁序。真实测试使用 Flyway 验证历史升级、校验和及重复执行。Flyway 与 JDBC 仅用于测试，默认应用不会自动执行迁移。现有开发网关持续显示 unbilled-development。
 
 V3 默认撤销 PUBLIC 的账务权限。部署时由迁移所有者执行 `deploy/billing-grants.sql`，通过 psql `-v runtime_role=... -v operator_role=...` 绑定已有角色的标识符。调用服务只能使用预扣、调用状态、检查点和结算函数，人工操作服务可开户、入账、恢复和处置 UNKNOWN，两者均不直接写表。事务入口固定 search_path 并用 SECURITY DEFINER 访问迁移所有者的表。生产账号不得拥有表、schema、超级用户、CREATEROLE 或迁移所有者成员关系。授权模板不清理既有额外权限，旧角色需另行审计。角色均为可信服务身份，最终用户租户授权和人工操作者审批仍由应用层负责。
 
 V4 提供内部只读 `reconcileAccount` 与 `reconcilePage`，返回单条 SQL 快照中的账户值、事件累计值、非终态预扣总额及 UNKNOWN / 过期数量。分页使用 tenant UUID 游标，每页最多 256 条，结果包含正常账户以便推进游标。单账户历史聚合成本仍随记录量增长，现有调用超时限制等待时间，尚未做大规模账本性能验证。只授予人工操作角色执行，不执行自动修复，不自动创建周期任务或告警。未来调度每轮从头扫描，处理扫描期间新增租户和分页间快照变化。恢复扫描 `billing.recover` 与审计处置 `billing.resolve_unknown` 仅授予人工操作角色，当前均为内部方法，不自动装配、不开放管理 HTTP API，操作者认证、审批与证据管理仍待交付。
 
-组件调用超时默认 5 秒，构造器允许 0–30 秒内的正值。预扣恢复期限要求 1–3600 秒，检查点每请求最多 4096 个，恢复批次 1–256。期限不是删除 TTL。PG 必须为权威主库，启用 fsync、full_page_writes，每个写事务强制 synchronous_commit=on。连接池和租户权限将在收费装配时配置。
+组件调用超时默认 5 秒，构造器允许 0–30 秒内的正值。预扣恢复期限要求 1–3600 秒，检查点每请求最多 4096 个，恢复批次 1–256。期限不是删除 TTL。PG 必须为权威主库，启用 fsync、full_page_writes，每个写事务强制 synchronous_commit=on。收费入口的连接池和权限见 §3.12。
 
 ```bash
 # 需要可用 Docker，测试创建并销毁独立 PostgreSQL，不连接部署数据库
@@ -256,7 +256,7 @@ V4 提供内部只读 `reconcileAccount` 与 `reconcilePage`，返回单条 SQL 
 
 ### 3.8 独立持久 Virtual Key 组件
 
-ADR-0015 与 V5 迁移增加持久凭据组件，当前不自动装配、不开放 HTTP 管理接口，也不替换开发入口访问 Key。构造器接收数据库连接工厂和外部注入的 32–1024 字节 pepper，超时固定 5 秒，无缓存。pepper 不写业务表或配置默认值，生产密钥注入、轮换、连接池与认证速率限制仍待接入。
+ADR-0015 与 V5 迁移增加持久凭据组件，当前不自动装配、不开放 HTTP 管理接口，也不替换开发入口访问 Key。构造器接收数据库连接工厂和外部注入的 32–1024 字节 pepper，超时固定 5 秒，无缓存。pepper 不写业务表或配置默认值，收费入口由 §3.12 注入凭据并提供连接池，轮换与认证前限流待接入。
 
 `deploy/billing-grants.sql` 还为运行服务授予 identity.lookup_key，为人工操作服务授予创建、禁用和暂停/恢复函数，不允许两个服务直接读取摘要表或写身份表。所有表均对 PUBLIC 关闭。操作账号需由受控管理服务持有，调用前必须完成管理员、租户和操作者权限校验。
 
@@ -264,17 +264,17 @@ ADR-0015 与 V5 迁移增加持久凭据组件，当前不自动装配、不开�
 
 ### 3.9 内部非流式收费编排
 
-ADR-0016 的 `BilledCompletionService` 需要显式构造，不新增环境配置默认值，也不启用收费路由。调用方必须提供可信固定模型/渠道/价格版本、输入 Token 预扣上限、最大输出 Token 和无重试的单次传输。模型配置最多 128 条，输入与输出上限均不超过 1,000,000 Token。输入按配置上限预扣，可能冻结多于实际使用的额度，尚未实现通用估算。
+ADR-0016 的 `BilledCompletionService` 由 §3.12 的可选配置构造。调用方必须提供可信固定模型/渠道/价格版本、输入 Token 预扣上限、最大输出 Token 和无重试的单次传输。模型配置最多 128 条，输入与输出上限均不超过 1,000,000 Token。输入按配置上限预扣，可能冻结多于实际使用的额度，尚未实现通用估算。
 
 上游等待时长必须大于零且不超过 300 秒，恢复租期为等待时长向下取整秒数加 60 秒，数据库每步等待最多 5 秒。请求指纹按 UTF-8 字段总量最多 10MB，在每实例 2 线程、每线程最多 32 个排队任务的有界调度器执行，实例关闭时释放调度器。请求号由可信调用方提供，同租户同号重放拒绝，不回放响应。
 
-部署必须安装 V6 并重新执行审查后的授权模板，运行服务增加 prepare_invocation、dispatch_invocation 和 abort_invocation 的执行权限。取消或失败执行有界的所有者限定清理，清理失败保留持久依据并依赖过期恢复，不能将客户端取消或数据库语句取消理解为确认回滚。正常响应必须先持久化最终真实 usage 并结算。缺失或超限 usage 返回错误并保留 UNKNOWN 冻结额。周期恢复、告警、收费 HTTP、流式收费与速率限制仍待装配。
+部署必须安装 V6 并重新执行审查后的授权模板，运行服务增加 prepare_invocation、dispatch_invocation 和 abort_invocation 的执行权限。取消或失败执行有界的所有者限定清理，清理失败保留持久依据并依赖过期恢复，不能将客户端取消或数据库语句取消理解为确认回滚。正常响应必须先持久化最终真实 usage 并结算。缺失或超限 usage 返回错误并保留 UNKNOWN 冻结额。周期恢复、告警和流式收费仍待装配。
 
 ### 3.10 独立 Redis RPM / TPM 组件
 
-ADR-0017 的 `RedisRateLimiter` 不自动装配，不读取 Redis 环境变量，不改变开发网关。构造时由调用方提供 Lettuce 连接并负责关闭，连接要求 `requestQueueSize` 为 1–256、`disconnectedBehavior=REJECT_COMMANDS`、`autoReconnect=false`，防止断连缓存和在途命令重放。断连后必须由装配层建立并替换连接，当前组件不自行重连。连接建立、TLS、外部凭据和 Redis ACL 由后续装配管理。
+ADR-0017 的 `RedisRateLimiter` 不自动装配，不读取 Redis 环境变量，不改变开发网关。构造时由调用方提供 Lettuce 连接并负责关闭，连接要求 `requestQueueSize` 为 1–256、`disconnectedBehavior=REJECT_COMMANDS`、`autoReconnect=false`，防止断连缓存和在途命令重放。断连后必须由装配层建立并替换连接，当前组件不自行重连。收费装配和 Redis ACL 要求见 §3.12。
 
-每次调用固定 2 秒超时，无自动重试，超时或取消不保证服务器回滚计数。调用方只能使用已认证的 UUID tenantId / keyId，限额由可信策略提供，范围 0–1,000,000,000,000，零限额拒绝，TPM 单次预留为 1–1,000,000,000,000。没有默认业务限额和 fail-open。每维最多 61 个秒桶、成功准入 TTL 为 120 秒，窗口保守覆盖 60 秒，最多多限制约一秒。拒绝返回 1–61 秒重试建议，尚未映射实际 HTTP Retry-After 头。
+每次调用固定 2 秒超时，无自动重试，超时或取消不保证服务器回滚计数。调用方只能使用已认证的 UUID tenantId / keyId，限额由可信策略提供，范围 0–1,000,000,000,000，零限额拒绝，TPM 单次预留为 1–1,000,000,000,000。没有默认业务限额和 fail-open。每维最多 61 个秒桶、成功准入 TTL 为 120 秒，窗口保守覆盖 60 秒，最多多限制约一秒。拒绝返回 1–61 秒重试建议，收费入口映射为 HTTP Retry-After 头。
 
 运行 Redis 7 真实测试可使用 `./mvnw -pl penstock-governance -am -Pratelimit-integration clean verify`，既有 billing-integration 会运行全部真实存储测试。新增 Lettuce 依赖为 Apache-2.0，由 Spring Boot BOM 锁定版本。Redis 只保存临时限流状态，重启丢失计数不影响权威财务事实，但会缩短限流保护。生产部署应使用专用受限命名空间与凭据，防止任意 Hash 写入，当前未完成 Redis Cluster 或 Sentinel 故障转移验收。
 
@@ -294,6 +294,72 @@ ADR-0017 的 `RedisRateLimiter` 不自动装配，不读取 Redis 环境变量�
 | 会话 | 最多 1024 个，不挤掉其他有效会话，容量不足返回 503；登录后固定 30 分钟，过期查询或下次成功验证时回收 |
 
 账号和角色仅启动加载，撤销或轮换须更新 Secret 并重启。重启让全部会话失效，也清空登录保护；不支持滚动升级保留会话或多副本共享锁定。`admin.audit` 记录直连端地址（使用代理时是代理地址），部署方负责日志采集、保留和访问控制。日志丢失不触发事务回滚；不能作为要求持久、原子审计的业务写入方案。无管理数据库或 Redis 依赖。
+
+### 3.12 非流式收费入口
+
+阶段 A 受控验证，非生产发布。`penstock.gateway.billed-enabled`（环境变量 `PENSTOCK_BILLED_GATEWAY_ENABLED`）默认 `false`，与 `development-enabled` 同时为真时启动失败。仅业务监听允许[两个非流式 POST](./04-api-design.md#收费请求契约)，不开放模型列表。不要让反向代理重试、跟随重定向、合并重复头或记录正文及凭据；使用 TLS 并在代理侧限制并发、来源和请求体。管理会话不参与收费鉴权。
+
+**可复现验证**：在仓库根目录运行 `./mvnw -B -ntp clean verify`、`python -I scripts/smoke_billed.py`（需 Docker）。脚本只使用回环临时容器、一次性凭据和模拟上游；测试夹具初始化的账号及余额不是运行时能力。
+
+**部署前置**：
+
+1. 在独立 PG16 主库上由迁移所有者使用 Flyway `-locations=filesystem:penstock-governance/src/main/resources/db/billing migrate` 后用同一位置 `validate`，确认 V1–V7 全部成功。数据库地址与迁移凭据通过外部受控环境注入迁移工具，不交给网关。部署前核对 WAL 持久化、备份、`fsync` 和 `full_page_writes`。JAR 不运行迁移，也不替代 Flyway 校验。
+2. 单独创建无成员关系、无所有权及特权的登录角色，限制到目标库。由迁移所有者对该库执行 `psql -X -v runtime_role=billed_runtime -f penstock-bootstrap/src/test/resources/billed-runtime.sql`（替换角色名）。只授予两个 schema 的 USAGE 和 `lookup_key`、`prepare_invocation`、`dispatch_invocation`、`abort_invocation`、`record_usage`、`settle` 六个函数。**不要**对该角色再运行通用 `deploy/billing-grants.sql`。连接每次借出检查这些函数、直接表权限、schema 创建权、主要角色特权及主库持久化条件，检查失败拒绝操作。部署方仍须审计角色继承、列授权、其他 schema 和权限变更；检查不能避免检查后撤权。
+3. 独立受信操作服务通过 §3.7–3.8 的操作角色和函数开户、入账并签发有模型/协议授权的 Key，记录租户及 Key UUID，安全分发一次性明文。签发方与网关注入相同的随机 pepper（UTF-8 字节 32–1024，不做 Base64 解码）。网关不持有迁移或操作凭据，不自动开户、充值、签发或解除 UNKNOWN。
+4. Redis 7 使用专用实例和 ACL 用户，重置既有授权后仅允许 `~pen:*:rl:* +eval +time +hlen +hgetall +hdel +hincrby +expire +ping +hello`，独立设置凭据。PG 和 Redis 均默认开启校验证书的 TLS，只有字面地址 `127.0.0.1` 可显式设 `tls: false` 做本地验证。禁止使用管理员或匿名用户。
+5. 从受控环境提供下列占位值，用 `--spring.config.additional-location=file:...` 加载独立配置。收费不需要开发访问 Key。路由、权限策略与价格只在启动时绑定，更新后重启；无通配策略或默认价格。
+
+```yaml
+penstock:
+  gateway:
+    billed-enabled: true
+    default-max-tokens: 200
+    models:
+      - name: text-local
+        max-output-tokens: 500
+        channels:
+          - id: fixed
+            protocol: OPENAI
+            base-url: ${UPSTREAM_ORIGIN}
+            physical-model: ${UPSTREAM_MODEL}
+            api-key: ${UPSTREAM_KEY}
+  billing:
+    pepper: ${KEY_PEPPER}
+    database: ${BILLING_DATABASE}
+    postgres:
+      host: ${PG_HOST}
+      port: 5432
+      username: ${PG_RUNTIME_USER}
+      password: ${PG_RUNTIME_PASSWORD}
+    redis:
+      host: ${REDIS_HOST}
+      port: 6379
+      username: ${REDIS_LIMIT_USER}
+      password: ${REDIS_LIMIT_PASSWORD}
+    prices:
+      - model: text-local
+        channel-id: fixed
+        version: v1
+        input-token-limit: 1000
+        input-price: 1500
+        output-price: 2500
+    limits:
+      - tenant-id: ${TENANT_UUID}
+        key-id: ${KEY_UUID}
+        rpm: 30
+        tpm: 60000
+```
+
+每模型恰好一个渠道和一条按模型名、渠道 ID 精确匹配的价格（1–128 个模型）。价格版本为 1–64 位 ASCII 字母、数字、`_` 或 `-`，单价为每百万 Token 的非负整数 micros，缺失拒绝，显式零价允许。输入预留与最大输出各 1–1,000,000，TPM 和预扣按输入上限加本次 `max_tokens`，不是输入估算。`limits` 为 1–4096 个不重复的 `(tenant-id,key-id)`，RPM/TPM 均须显式提供，范围见 §3.10。缺策略或存储异常返回 503，不放行；本地 429 带 Redis 返回的整秒重试建议。重试仍计窗口，后续失败不补偿。
+
+| 资源 | 收费运行边界 |
+| --- | --- |
+| HTTP | 请求体 10 MiB、30 秒；JSON 上游响应 10 MiB。沿用 §3.6 的连接数、等候队列、默认 Token 数与超时；非流式 `first-token-timeout` 覆盖整次响应，`max-duration` 最多 300 秒。仅 `singleAttempt`，忽略开发 `max-attempts`，无传输重试或回退 |
+| 编解码 | 独立 2 线程、每线程最多排队 16 项；指纹与预检见 §3.9 |
+| PG | R2DBC 池初始 0，最多 16，等待队列 32，借用 3 秒，建连和锁等待 2 秒，语句 4 秒，单步 5 秒，不重试。`r2dbc-pool` 与传递依赖 `reactor-pool` 由 Boot BOM 管理，均 Apache-2.0，纳入 SBOM 扫描 |
+| Redis | 启动建立一个连接，连接及命令时限 2 秒，队列 128，断连不重放、不自动重连；恢复服务后重启网关。停机关闭连接、客户端、连接池与调度器 |
+
+探针正常不表示 PG 授权、Redis ACL 或真实上游可用。首次启用先在隔离环境验证。若已派发且结果不明，保留冻结额，暂停该租户新调用；不要换号重发。用操作角色按 §3.7 执行过期恢复、核对事件及证据，再经审批处置 UNKNOWN。无自动恢复调度，不能把客户端取消等同于上游未执行。
 
 ## 4. 优雅停机与滚动发布
 
@@ -340,9 +406,9 @@ sequenceDiagram
 
 | 场景 | 处置步骤 |
 | :--- | :--- |
-| **Redis 不可用** | 1) 检查连接与 Sentinel 主从切换；2) 确认限流组件按 fail-closed 拒绝（无 fail-open）；3) Redis 只保存临时限流状态，恢复后无需重建账务余额。限流组件尚未装配，未收费开发入口不受影响。 |
+| **Redis 不可用** | 1) 检查连接与 Sentinel 主从切换；2) 确认限流组件按 fail-closed 拒绝（无 fail-open）；3) Redis 只保存临时限流状态，恢复后无需重建账务余额。仅收费入口装配限流，未收费开发入口不受影响。 |
 | **Redis 数据丢失** | Redis 只保存临时限流状态，丢失计数会缩短限流保护，不影响 PostgreSQL 权威账务；从 AOF/副本恢复，不得以 Redis 重建余额。 |
-| **PostgreSQL 不可用** | PostgreSQL 是权威账务，收费调用必须 fail-closed：拒绝且不调用上游，不得放行后补账。恢复后先核对数据库与迁移/授权状态，控制面按依赖错误处理；当前收费入口尚未装配。 |
+| **PostgreSQL 不可用** | PostgreSQL 是权威账务，收费调用必须 fail-closed：拒绝且不调用上游，不得放行后补账。恢复后先核对数据库与迁移/授权状态，控制面按依赖错误处理；收费入口仅按 §3.12 显式装配。 |
 | **账务写入延迟** | 检查 PostgreSQL 写入延迟与连接；收费调用按 fail-closed 拒绝，不放行。当前无独立账单队列、周期恢复或账务告警指标（待交付）。 |
 | **渠道大面积熔断** | 查看 `penstock_circuit_state` 与上游状态页；必要时在控制台禁用故障渠道或调整优先级；确认备用渠道健康；恢复后等待半开探测。 |
 | **渠道 401/403 告警** | 核对渠道 API Key 是否过期/被吊销；在控制台重置 Key；确认新 Key 连通性测试通过。 |

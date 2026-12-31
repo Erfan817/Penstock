@@ -175,6 +175,57 @@ class ChatRoutesTest {
                 .expectError(GatewayException.class).verify();
     }
 
+    private WebTestClient billed(BilledChatCompletion completion) {
+        return WebTestClient.bindToRouterFunction(new BilledChatRoutes(completion, codecs, 100,
+                        reactor.core.scheduler.Schedulers.immediate()).routes())
+                .webFilter(RequestMetadataFilter.billed()).build();
+    }
+
+    @Test void billedRequiresOneCanonicalV4IndependentOfCorrelationAndRejectsStreams() {
+        var called = new AtomicBoolean();
+        var client = billed((key, protocol, operation, request) -> {
+            called.set(true);
+            return JdkFlowAdapter.publisherToFlowPublisher(Flux.empty());
+        });
+        String id = "12345678-abcd-4123-8abc-123456789012";
+        for (var ids : List.of(new String[0], new String[]{id, id}, new String[]{id + "," + id},
+                new String[]{id.toUpperCase()}, new String[]{id.replace("-4", "-7")},
+                new String[]{id.replace("-8", "-c")}, new String[]{"1-a-4000-8000-1"})) {
+            client.post().uri("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer test-key").header("x-request-id", id).header("Idempotency-Key", ids)
+                    .bodyValue("{}").exchange().expectStatus().isBadRequest()
+                    .expectHeader().valueEquals("x-penstock-error-code", "INVALID_REQUEST");
+        }
+        client.post().uri("/v1/chat/completions").header("Authorization", "Bearer test-key")
+                .header("Idempotency-Key", id).contentType(MediaType.APPLICATION_JSON).bodyValue("stream")
+                .exchange().expectStatus().isBadRequest().expectHeader().valueEquals("x-penstock-error-code", "UNSUPPORTED_CONVERSION");
+        client.post().uri("/v1/messages").header("Idempotency-Key", id).header("x-api-key", "a", "b")
+                .exchange().expectStatus().isUnauthorized();
+        client.get().uri("/v1/models").exchange().expectStatus().isNotFound();
+        assertThat(called).isFalse();
+    }
+
+    @Test void billedSubscribesOnceAndPreservesOnlyLocalRetryAdvice() {
+        var subscribed = new java.util.concurrent.atomic.AtomicInteger();
+        var id = UUID.randomUUID();
+        var client = billed((key, protocol, operation, request) -> JdkFlowAdapter.publisherToFlowPublisher(Flux.defer(() -> {
+            assertThat(operation).isEqualTo(id);
+            assertThat(key).isEqualTo("test-key");
+            assertThat(request.metadata().requestId()).isNotEqualTo(id.toString());
+            subscribed.incrementAndGet();
+            return Flux.error(protocol == Protocol.ANTHROPIC ? GatewayException.rateLimited(GatewayErrorCode.TPM_LIMIT_EXCEEDED, 19)
+                    : new GatewayException(GatewayErrorCode.UPSTREAM_UNAVAILABLE));
+        })));
+        client.post().uri("/v1/messages").header("x-api-key", "test-key").header("Idempotency-Key", id.toString())
+                .header("anthropic-version", "2023-06-01").contentType(MediaType.APPLICATION_JSON).bodyValue("{}")
+                .exchange().expectStatus().isEqualTo(429).expectHeader().valueEquals("Retry-After", "19")
+                .expectHeader().doesNotExist("x-penstock-mode");
+        client.post().uri("/v1/chat/completions").header("Authorization", "Bearer test-key").header("Idempotency-Key", id.toString())
+                .contentType(MediaType.APPLICATION_JSON).bodyValue("{}").exchange().expectStatus().isEqualTo(503)
+                .expectHeader().doesNotExist("Retry-After");
+        assertThat(subscribed).hasValue(2);
+    }
+
     private WebTestClient client() {
         return client(Duration.ofSeconds(30));
     }
