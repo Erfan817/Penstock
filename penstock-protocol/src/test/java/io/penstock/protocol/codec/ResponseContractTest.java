@@ -125,6 +125,9 @@ class ResponseContractTest {
             assertThat(root.at("/error/message").stringValue()).isEqualTo(code.defaultMessage());
             assertThat(root.at("/error/code").stringValue()).isEqualTo(code.name());
             assertThat(root.at("/error/type").stringValue()).isNotBlank();
+            if (code == BILLING_REQUEST_CONFLICT) {
+                assertThat(root.at("/error/type").stringValue()).isEqualTo("invalid_request_error");
+            }
             if (codec instanceof AnthropicCodec) { assertThat(root.path("type").stringValue()).isEqualTo("error"); }
             else { assertThat(root.at("/error/param").isNull()).isTrue(); }
         }
