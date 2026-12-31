@@ -1,0 +1,3 @@
+/src/api/generated/
+*.p12
+/coverage/

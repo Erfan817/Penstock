@@ -1,0 +1,52 @@
+name: console checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: console-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui:
+    name: verify console
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: penstock-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: penstock-ui/.nvmrc
+          cache: npm
+          cache-dependency-path: penstock-ui/package-lock.json
+      - name: select pinned npm for this job
+        run: |
+          npm install --prefix "$RUNNER_TEMP/console-tools" --no-audit --ignore-scripts npm@11.13.0
+          echo "$RUNNER_TEMP/console-tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run generate
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: package the real application for the browser journey
+        working-directory: .
+        run: bash ./mvnw -B -ntp -DskipTests package
+      - name: test both roles over loopback HTTPS in Chrome
+        env:
+          PLAYWRIGHT_CHANNEL: chrome
+        run: npm run test:e2e
