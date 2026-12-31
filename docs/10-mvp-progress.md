@@ -2,6 +2,8 @@
 
 更新于 2026-12-26，关联 MVP、FR-1、FR-2、FR-3.4、FR-3.5 和 NFR-3。完整 MVP 尚未完成，M1 与 M2 尚未开始。
 
+后续全栈路线与阶段验收条件见 [Java 全栈开发路线](./11-fullstack-development-roadmap.md)。
+
 ## 已交付的文本链路
 
 OpenAI 与 Anthropic 文本请求、非流式响应和 SSE 已具备双向转换，开发入口默认关闭。显式开启后仍为 unbilled-development，不具备生产 Virtual Key、租户权限、限流和收费能力。

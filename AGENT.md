@@ -8,8 +8,9 @@
 
 - **项目名称**：Penstock（云原生 Java AI & MCP 统一流量网关）
 - **核心技术栈**：
-  - 后端数据面 & 控制面：Java 21 + Spring Boot 4.2+ + Spring WebFlux (Reactor Netty) + Caffeine + Redis (Lua / PubSub / Stream) + PostgreSQL 16 (`pgvector`) + Flyway + Resilience4j + JTokkit + Micrometer/OTel
-  - 管理控制台前端：Vue 3 + TypeScript + Vite + Tailwind CSS / Naive UI（或 ECharts）
+  - 后端数据面 & 控制面：Java 21 + Spring Boot 4.x + Spring WebFlux (Reactor Netty) + Caffeine + Redis (Lua / PubSub / Stream) + PostgreSQL 16 (`pgvector`) + Flyway + Resilience4j + JTokkit + Micrometer/OTel
+  - 管理控制台前端：Vue 3 + TypeScript + Vite + Vue Router + Pinia；UI 组件库在首个前端增量中从 Naive UI / Element Plus 选定其一，图表使用 ECharts
+  - API 契约：REST + OpenAPI 3；前端 API 类型从 OpenAPI 生成，不重复维护手写契约
 - **工程基线**：JDK 21、Maven 3.9+（使用 Maven Wrapper）、Node.js 20+ / npm、Docker（本地依赖服务）
 - **文档索引**：
   - 文档中心：`docs/README.md`
@@ -22,6 +23,7 @@
   - 测试策略：`docs/07-testing-strategy.md`
   - 架构决策：`docs/adr/`
   - 同类项目参考：`docs/08-reference-projects.md`
+  - [Java 全栈开发路线与验收清单](./docs/11-fullstack-development-roadmap.md)，多 Agent 分支分工见 §7
 
 ---
 
@@ -48,10 +50,13 @@
 
 ---
 
-## 3. MVP 范围与开发顺序
+## 3. 当前阶段与开发顺序
 
-- 当前项目进入 M0 工程阶段，落地范围见 `docs/09-development-baseline.md`。开发任务必须落在 `docs/01-functional-requirements.md` §1.4 所定义的交付阶段，并在 PR/任务说明中标注对应阶段与 FR 编号。
-- 优先完成一条纵向端到端链路：协议入口 → 鉴权/路由 → 上游调用 → 流式转发 → 计量/结算 → 可观测与管理。不要为了“预留扩展”先实现未进入当前阶段的抽象层或插件运行时。
+- M0 工程基线和多个 MVP 内部组件已交付，但完整 MVP 主链路、管理 API 与控制台仍未完成。精确状态以 `docs/10-mvp-progress.md`、模块源码和已验证测试为准，不能把规划功能写成已交付能力。
+- 新开发任务先对照 `docs/11-fullstack-development-roadmap.md` 选定阶段，并标注阶段、对应 FR、非目标和验收条件。全栈目标是在保留网关定位的基础上补齐控制台、管理 API、端到端用户旅程和可复现演示。
+- 优先交付可独立验收的纵向链路：HTTP 入口 → 身份/租户授权 → 路由与上游调用 → 计量/结算 → 管理查询与审计 → 前端展示。MVP 收费链路必须遵守对应 ADR，不能把独立组件视为已经接入。
+- UI 使用 Vue 3 + TypeScript + Vite。管理 API 以 OpenAPI 契约为准，前端生成类型；关键权限和租户隔离始终在服务端实施。
+- 不为简历关键词引入未解决架构负担。阶段外协议、MCP、PII、语义缓存、微服务拆分或额外中间件需有明确产品目标、故障边界与验收依据。
 - 协议和渠道接入按能力逐项交付。实现者必须更新 `CapabilityProfile`、映射/降级表和契约测试，不得仅因 HTTP 请求成功就标记协议兼容。
 - 新增功能前先写清故障行为、资源上限、权限边界和验收测试。未决账务 RPO、配置发布原子性或协议语义问题不得由实现者静默拍板，应新增/更新 Proposed ADR 并在交付说明中列出。
 
@@ -152,13 +157,14 @@ cd penstock-ui && npm run build && npx vue-tsc --noEmit
   - `scope`：`common` | `protocol` | `core` | `governance` | `mcp` | `control` | `ui` | `infra` | `docs`
   - 示例：`feat(governance): add atomic reserve/reconcile lua scripts`
 - **PR 要求**：描述变更内容、关联需求编号（如 `FR-3.4`）、测试方式与影响范围；跨模块变更需列出受影响模块 Owner。
+- **并行任务认领**：先查[分支分工表](./docs/11-fullstack-development-roadmap.md#7-多-agent-分支分工)、现有 PR 和工作树。主协调 Agent 分配负责人、写入目录、共享契约和验收场景。每个开发 Agent 使用独立分支与工作树，避免重复认领或同时改写共享文件。
 
 ### 7.1 小增量合并节奏
 
 自 2026-12-26 起，按以下节奏交付，完整 MVP 完成前也持续向 `main` 合并已验证的增量。
 
 1. 每个特性分支只承载一个可独立验收的增量。契约、实现和必要测试可在同一增量中交付，完成后立即进入 PR 与合并流程。
-2. 相对最新 `origin/main` 累计达到 5 个未合并提交，或累计开发达到 2 个工作日，也必须进入收尾，以最先触发的条件为准。跨会话继续开发时先核对分支状态和触发条件。阈值用于限制分支积累，不允许因此降低质量门禁。2026-12-26 采纳本规则时，`feat/mvp-model-gateway` 已有 17 个未合并提交，按既定门槛立即收尾。
+2. 相对最新 `origin/main` 累计达到 5 个未合并提交，或累计开发达到 2 个工作日，也必须进入收尾，以最先触发的条件为准。跨会话继续开发时先核对分支状态和触发条件。阈值用于限制分支积累，不允许因此降低质量门禁。
 3. 进入收尾后，仅继续必要的测试、缺陷修复、文档同步和评审修改，不再叠加下一项功能。尚未完成的功能保持关闭或不装配，并明确其边界；无法安全拆分时记录具体阻塞，优先解决。
 4. 负责交付的 Agent 完成 PR、检查与合并流程。用户已授权按本节规则推进后续合并，无需每次重复询问；遇到需要用户决定的产品范围、权限调整或破坏性操作时另行确认。
 5. 合并后从最新 `origin/main` 创建下一条特性分支。不得继续向已合并分支追加新功能。
@@ -169,7 +175,7 @@ cd penstock-ui && npm run build && npx vue-tsc --noEmit
 - PR 的最终提交通过适用的远程 CI，包含构建、测试、密钥与依赖漏洞扫描。评审无未解决的阻断问题，且与最新 `main` 的集成状态已验证；合并队列或合并检查发现问题时先修复再合并。
 - 文档准确区分已交付组件、已装配的对外能力和尚未完成的范围。阶段性合并不等于生产发布，也不等于完整 MVP 验收通过。
 - 通过 GitHub PR 合并并遵守实际分支保护，不绕过检查、不强推 `main`、不擅自调整保护设置。合并后核对远程 `main` 已包含本批变更，并确认合并后 CI 结果；失败时优先修复。
-- 当前 `feat/mvp-model-gateway` 在制定本规则时已有 17 个未合并提交，已触发收尾。下一项交付工作优先完成该批次的文档核对、整体评审、PR 与合并，随后再开始可信限额策略等新功能。不得继续以等待完整 MVP 为由延后合并。
+- `feat/mvp-model-gateway` 已通过 PR #1 合并到 `main`。后续每个增量从最新 `origin/main` 新建特性分支，按 `docs/11-fullstack-development-roadmap.md` 的阶段推进，先在阶段 A 完成 MVP 主链路。
 - 本节为人工与 Agent 执行的仓库工作流程，未配置定时任务或无人值守合并机器人。每次恢复开发和交付增量时按上述条件检查并推进。
 
 ---
@@ -177,6 +183,6 @@ cd penstock-ui && npm run build && npx vue-tsc --noEmit
 ## 8. 文档与变更同步
 
 - 新增 API 端点或修改请求/响应结构时，同步更新 `docs/04-api-design.md`、控制面 OpenAPI 注解及 `docs/02-technical-design.md` 对应章节。
-- 新增管理页面或交互变更时，同步更新 `docs/03-ui-ux-design.md`。
+- 新增管理页面或交互变更时，同步更新 `docs/03-ui-ux-design.md`，并在 `docs/11-fullstack-development-roadmap.md` 更新阶段状态或验收结果（如路线有变化）。
 - 新增表/Redis Key/Lua 脚本时，同步更新 `docs/05-data-model.md` 并提交 Flyway 迁移。
 - 修改默认超时/限额/阈值时，同步更新 `docs/06-deployment-operations.md` §3。
