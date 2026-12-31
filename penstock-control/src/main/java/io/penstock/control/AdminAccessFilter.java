@@ -40,6 +40,8 @@ public final class AdminAccessFilter implements WebFilter {
     /** Register only explicit operations. The policy must authorize the actual target or throw. */
     public interface Resource {
         boolean matches(HttpMethod method, String path);
+        /** A fixed audit label only, never raw request data. */
+        default String operation(String path) { return "RESOURCE"; }
         void authorize(AdminIdentity identity);
     }
 
@@ -70,15 +72,17 @@ public final class AdminAccessFilter implements WebFilter {
                     + HexFormat.of().toHexDigits(RANDOM.nextLong()) + "-01");
         }
         String path = exchange.getRequest().getPath().pathWithinApplication().value();
+        var resource = resources.stream().filter(r -> r.matches(exchange.getRequest().getMethod(), path))
+                .findFirst().orElse(null);
         String operation = switch (path) {
             case BASE + "/auth/login" -> "LOGIN";
             case BASE + "/auth/logout" -> "LOGOUT";
             case BASE + "/auth/me" -> "ME";
-            default -> "RESOURCE";
+            default -> resource == null ? "RESOURCE" : resource.operation(path);
         };
         response.beforeCommit(() -> Mono.fromRunnable(() -> audit(exchange, operation, requestId)));
         return Mono.defer(() -> {
-            check(exchange, path);
+            check(exchange, path, resource);
             return chain.filter(exchange);
         }).onErrorResume(error -> {
             if (response.isCommitted()) { return Mono.error(error); }
@@ -92,7 +96,7 @@ public final class AdminAccessFilter implements WebFilter {
         });
     }
 
-    private void check(ServerWebExchange exchange, String path) {
+    private void check(ServerWebExchange exchange, String path, @Nullable Resource resource) {
         var request = exchange.getRequest();
         var method = request.getMethod();
         var headers = request.getHeaders();
@@ -110,13 +114,8 @@ public final class AdminAccessFilter implements WebFilter {
         }
         if (login || (method == HttpMethod.GET && path.equals(BASE + "/auth/me"))
                 || (method == HttpMethod.POST && path.equals(BASE + "/auth/logout"))) { return; }
-        for (var resource : resources) {
-            if (session != null && resource.matches(method, path)) {
-                resource.authorize(session.identity());
-                return;
-            }
-        }
-        throw new GatewayException(PERMISSION_DENIED);
+        if (session == null || resource == null) { throw new GatewayException(PERMISSION_DENIED); }
+        resource.authorize(session.identity());
     }
 
     static @Nullable String cookie(ServerWebExchange exchange) {

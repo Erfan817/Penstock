@@ -180,7 +180,7 @@
 
 ### 5.1 认证与权限
 
-当前只开放以下三个认证操作，默认关闭。启用、代理和故障边界见[运维手册 §3.11](./06-deployment-operations.md#311-单实例管理登录)。所有路径相对 `/admin/api/v1`；响应采用 §5.2、`Cache-Control: no-store`，不在 URL 携带凭据。
+当前开放以下三个认证操作和 §5.3 的四个只读目录操作，默认关闭。启用、代理和故障边界见[运维手册 §3.11](./06-deployment-operations.md#311-单实例管理登录)。所有路径相对 `/admin/api/v1`；响应采用 §5.2、`Cache-Control: no-store`，不在 URL 携带凭据。
 
 | 操作 | 请求 | 成功 `data` |
 | --- | --- | --- |
@@ -194,7 +194,7 @@
 
 [OpenAPI 3.1 快照](../penstock-control/openapi.json) 是类型生成输入。`./mvnw -pl penstock-bootstrap -am test -Dtest=AdminHttpTest -Dsurefire.failIfNoSpecifiedTests=false` 用测试范围 springdoc 读取注解，在 `penstock-bootstrap/target/admin-openapi.json` 导出固定相对服务器地址的契约，并对照真实 HTTP 与快照。契约变化时先审查生成差异，再更新快照并重跑。应用 JAR 不提供 `/v3/api-docs` 或 Swagger UI。
 
-ADR-0015 的持久 Virtual Key 为独立内部组件，创建、禁用、租户暂停/恢复与审计同事务，运行服务只能验证凭据，管理服务只能执行管理函数，不能直接读取摘要表。该组件不验证最终管理员身份，也未接入现有开发入口。创建结果包含一次性明文，响应丢失不能重取同一密钥，列表、轮换和孤儿 Key 处理待管理 API 实现。空模型/协议白名单拒绝，禁用和暂停对下一次数据库鉴权生效，已鉴权的在途调用不会自动取消。下文除认证外的管理资源、自动化 Token 和示例请求均为后续设计。
+ADR-0015 的持久 Virtual Key 为独立内部组件，创建、禁用、租户暂停/恢复与审计同事务，运行服务只能验证凭据，管理服务只能执行管理函数，不能直接读取摘要表。该组件不验证最终管理员身份，也未接入现有开发入口。创建结果包含一次性明文，响应丢失不能重取同一密钥，列表、轮换和孤儿 Key 处理待管理 API 实现。空模型/协议白名单拒绝，禁用和暂停对下一次数据库鉴权生效，已鉴权的在途调用不会自动取消。下文除认证和只读目录外的管理资源、自动化 Token 和示例请求均为后续设计。
 
 ### 5.2 响应封装
 
@@ -222,9 +222,20 @@ ADR-0015 的持久 Virtual Key 为独立内部组件，创建、禁用、租户�
 
 分页响应 `data`：`{ "items": [], "total": 0, "page": 1, "size": 20 }`。分页参数：`page`（从 1 开始）、`size`（默认 20，最大 100）。
 
-管理面专用错误码：`VERSION_CONFLICT`（409）、`RESOURCE_NOT_FOUND`（404）、`RESOURCE_IN_USE`（409，如删除仍被引用的模型）、`VALIDATION_FAILED`（422，带 `details.fields`）。
+管理面专用错误码：`RESOURCE_NOT_FOUND`（404）；规划 `VERSION_CONFLICT`（409）、`RESOURCE_IN_USE`（409，如删除仍被引用的模型）、`VALIDATION_FAILED`（422，带 `details.fields`）。
 
 ### 5.3 资源与端点概览
+
+**已开放的只读目录**（FR-2.1、FR-6.1、FR-6.4）：仅 `ADMIN` 会话可读。未登录 401，`TENANT_OWNER` 403，授权先于参数检查和资源查找。无启用网关时列表为空；详情找不到时返回 `404 RESOURCE_NOT_FOUND`，不回显输入。列表 `data` 按 §5.2 分页，详情 `data` 与单个列表项相同。
+
+| 路径（仅 GET） | 可选过滤条件 | 返回字段 |
+| --- | --- | --- |
+| `/logical-models`、`/logical-models/{id}` | 列表 `name`：模型名子串，区分大小写，1–128 个 UTF-16 单元 | `id`、`name`、`maxOutputTokens`、`channelCount` |
+| `/channels`、`/channels/{id}` | 列表 `logicalModelId`：模型目录 ID；`protocol`：`OPENAI` 或 `ANTHROPIC`。同时提供时取交集 | `id`、`logicalModelId`、`logicalModelName`、`channelId`（模型内标识）、`protocol` |
+
+使用列表返回的 `id` 查询详情，不用原始模型名或 `channelId` 拼路径。模型 ID 为名称的 UTF-8 无填充 Base64url；渠道 ID 为模型 ID、`.` 和模型内标识的组合。标识不作为凭据。按模型名、再按模型内标识以 Java 字符串自然序升序排列，不表示路由优先级。过滤后再分页，`page` 为 1–2147483647，`size` 为 1–100，超出结果集返回空页。非法分页、空白或超长过滤值、未知协议、重复或未声明参数返回 `400 INVALID_REQUEST`。
+
+只投影启动配置，不返回地址、凭据、物理模型、健康或计费信息，不执行预览、连通性测试、模型调用或写操作。下表为整体规划，实际开放范围仅限上述 GET 和 §5.1 认证操作。
 
 | 资源 | 端点 | 说明 |
 | :--- | :--- | :--- |
