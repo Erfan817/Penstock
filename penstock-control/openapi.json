@@ -218,6 +218,311 @@
         } ],
         "tags" : [ "admin-auth-controller" ]
       }
+    },
+    "/admin/api/v1/channels" : {
+      "get" : {
+        "operationId" : "adminChannels",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "page",
+          "schema" : {
+            "type" : "integer",
+            "default" : 1,
+            "maximum" : 2147483647,
+            "minimum" : 1
+          }
+        }, {
+          "in" : "query",
+          "name" : "size",
+          "schema" : {
+            "type" : "integer",
+            "default" : 20,
+            "maximum" : 100,
+            "minimum" : 1
+          }
+        }, {
+          "in" : "query",
+          "name" : "logicalModelId",
+          "schema" : {
+            "type" : "string",
+            "pattern" : "^[A-Za-z0-9_-]{1,512}$"
+          }
+        }, {
+          "in" : "query",
+          "name" : "protocol",
+          "schema" : {
+            "type" : "string",
+            "enum" : [ "OPENAI", "ANTHROPIC" ]
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SuccessPageChannel"
+                }
+              }
+            },
+            "description" : "Filtered startup channels"
+          },
+          "400" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Invalid query"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Authentication required"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "ADMIN required"
+          }
+        },
+        "security" : [ {
+          "adminSession" : [ ]
+        } ],
+        "summary" : "List startup channels by model name then channel ID (ADMIN only)",
+        "tags" : [ "admin-catalog-controller" ]
+      }
+    },
+    "/admin/api/v1/channels/{id}" : {
+      "get" : {
+        "operationId" : "adminChannel",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "id",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SuccessChannel"
+                }
+              }
+            },
+            "description" : "Startup channel"
+          },
+          "400" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Invalid query"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Authentication required"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "ADMIN required"
+          },
+          "404" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/MissingResource"
+                }
+              }
+            },
+            "description" : "Unknown channel"
+          }
+        },
+        "security" : [ {
+          "adminSession" : [ ]
+        } ],
+        "summary" : "Get one startup channel by composite catalog ID (ADMIN only)",
+        "tags" : [ "admin-catalog-controller" ]
+      }
+    },
+    "/admin/api/v1/logical-models" : {
+      "get" : {
+        "operationId" : "adminLogicalModels",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "page",
+          "schema" : {
+            "type" : "integer",
+            "default" : 1,
+            "maximum" : 2147483647,
+            "minimum" : 1
+          }
+        }, {
+          "in" : "query",
+          "name" : "size",
+          "schema" : {
+            "type" : "integer",
+            "default" : 20,
+            "maximum" : 100,
+            "minimum" : 1
+          }
+        }, {
+          "description" : "Case-sensitive substring",
+          "in" : "query",
+          "name" : "name",
+          "schema" : {
+            "type" : "string",
+            "maxLength" : 128,
+            "minLength" : 1
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SuccessPageLogicalModel"
+                }
+              }
+            },
+            "description" : "Filtered startup models"
+          },
+          "400" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Invalid query"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Authentication required"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "ADMIN required"
+          }
+        },
+        "security" : [ {
+          "adminSession" : [ ]
+        } ],
+        "summary" : "List startup models by name (ADMIN only)",
+        "tags" : [ "admin-catalog-controller" ]
+      }
+    },
+    "/admin/api/v1/logical-models/{id}" : {
+      "get" : {
+        "operationId" : "adminLogicalModel",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "id",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SuccessLogicalModel"
+                }
+              }
+            },
+            "description" : "Startup model"
+          },
+          "400" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Invalid query"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Authentication required"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "ADMIN required"
+          },
+          "404" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/MissingResource"
+                }
+              }
+            },
+            "description" : "Unknown model"
+          }
+        },
+        "security" : [ {
+          "adminSession" : [ ]
+        } ],
+        "summary" : "Get one startup model by catalog ID (ADMIN only)",
+        "tags" : [ "admin-catalog-controller" ]
+      }
     }
   },
   "components" : {
@@ -238,6 +543,28 @@
           }
         },
         "required" : [ "role", "username" ]
+      },
+      "Channel" : {
+        "type" : "object",
+        "properties" : {
+          "channelId" : {
+            "type" : "string"
+          },
+          "id" : {
+            "type" : "string"
+          },
+          "logicalModelId" : {
+            "type" : "string"
+          },
+          "logicalModelName" : {
+            "type" : "string"
+          },
+          "protocol" : {
+            "type" : "string",
+            "enum" : [ "OPENAI", "ANTHROPIC" ]
+          }
+        },
+        "required" : [ "channelId", "id", "logicalModelId", "logicalModelName", "protocol" ]
       },
       "Current" : {
         "type" : "object",
@@ -287,6 +614,26 @@
         },
         "required" : [ "loggedOut" ]
       },
+      "LogicalModel" : {
+        "type" : "object",
+        "properties" : {
+          "channelCount" : {
+            "type" : "integer",
+            "format" : "int32"
+          },
+          "id" : {
+            "type" : "string"
+          },
+          "maxOutputTokens" : {
+            "type" : "integer",
+            "format" : "int32"
+          },
+          "name" : {
+            "type" : "string"
+          }
+        },
+        "required" : [ "channelCount", "id", "maxOutputTokens", "name" ]
+      },
       "Login" : {
         "type" : "object",
         "additionalProperties" : false,
@@ -304,6 +651,96 @@
           }
         },
         "required" : [ "password", "username" ]
+      },
+      "MissingResource" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string",
+            "enum" : [ "RESOURCE_NOT_FOUND" ]
+          },
+          "details" : {
+            "type" : "object",
+            "additionalProperties" : {
+              "type" : "string"
+            }
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "details", "message", "requestId" ]
+      },
+      "PageChannel" : {
+        "type" : "object",
+        "properties" : {
+          "items" : {
+            "type" : "array",
+            "items" : {
+              "$ref" : "#/components/schemas/Channel"
+            }
+          },
+          "page" : {
+            "type" : "integer",
+            "format" : "int32"
+          },
+          "size" : {
+            "type" : "integer",
+            "format" : "int32"
+          },
+          "total" : {
+            "type" : "integer",
+            "format" : "int32"
+          }
+        },
+        "required" : [ "items", "page", "size", "total" ]
+      },
+      "PageLogicalModel" : {
+        "type" : "object",
+        "properties" : {
+          "items" : {
+            "type" : "array",
+            "items" : {
+              "$ref" : "#/components/schemas/LogicalModel"
+            }
+          },
+          "page" : {
+            "type" : "integer",
+            "format" : "int32"
+          },
+          "size" : {
+            "type" : "integer",
+            "format" : "int32"
+          },
+          "total" : {
+            "type" : "integer",
+            "format" : "int32"
+          }
+        },
+        "required" : [ "items", "page", "size", "total" ]
+      },
+      "SuccessChannel" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/Channel"
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "data", "message", "requestId" ]
       },
       "SuccessCurrent" : {
         "type" : "object",
@@ -332,6 +769,63 @@
           },
           "data" : {
             "$ref" : "#/components/schemas/LoggedOut"
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "data", "message", "requestId" ]
+      },
+      "SuccessLogicalModel" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/LogicalModel"
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "data", "message", "requestId" ]
+      },
+      "SuccessPageChannel" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/PageChannel"
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "data", "message", "requestId" ]
+      },
+      "SuccessPageLogicalModel" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/PageLogicalModel"
           },
           "message" : {
             "type" : "string"
