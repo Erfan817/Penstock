@@ -1,0 +1,355 @@
+{
+  "openapi" : "3.1.0",
+  "info" : {
+    "title" : "Penstock admin",
+    "version" : "v1"
+  },
+  "servers" : [ {
+    "url" : "/"
+  } ],
+  "paths" : {
+    "/admin/api/v1/auth/login" : {
+      "post" : {
+        "operationId" : "adminLogin",
+        "parameters" : [ {
+          "in" : "header",
+          "name" : "X-CSRF-Token",
+          "required" : true,
+          "schema" : {
+            "type" : "string",
+            "enum" : [ "login" ]
+          }
+        } ],
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "$ref" : "#/components/schemas/Login"
+              }
+            }
+          },
+          "required" : true
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SuccessCurrent"
+                }
+              }
+            },
+            "description" : "New session",
+            "headers" : {
+              "Set-Cookie" : {
+                "schema" : {
+                  "type" : "string"
+                },
+                "style" : "simple"
+              }
+            }
+          },
+          "400" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Invalid request"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Authentication required"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Permission denied"
+          },
+          "413" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Body exceeds 4 KiB"
+          },
+          "429" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Login throttled",
+            "headers" : {
+              "Retry-After" : {
+                "schema" : {
+                  "type" : "integer"
+                },
+                "style" : "simple"
+              }
+            }
+          },
+          "503" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Capacity exhausted"
+          }
+        },
+        "tags" : [ "admin-auth-controller" ]
+      }
+    },
+    "/admin/api/v1/auth/logout" : {
+      "post" : {
+        "operationId" : "adminLogout",
+        "parameters" : [ {
+          "in" : "header",
+          "name" : "X-CSRF-Token",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SuccessLoggedOut"
+                }
+              }
+            },
+            "description" : "Revoked session",
+            "headers" : {
+              "Set-Cookie" : {
+                "schema" : {
+                  "type" : "string"
+                },
+                "style" : "simple"
+              }
+            }
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Authentication required"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Permission denied"
+          }
+        },
+        "security" : [ {
+          "adminSession" : [ ]
+        } ],
+        "tags" : [ "admin-auth-controller" ]
+      }
+    },
+    "/admin/api/v1/auth/me" : {
+      "get" : {
+        "operationId" : "adminMe",
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SuccessCurrent"
+                }
+              }
+            },
+            "description" : "Current session"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Authentication required"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description" : "Permission denied"
+          }
+        },
+        "security" : [ {
+          "adminSession" : [ ]
+        } ],
+        "tags" : [ "admin-auth-controller" ]
+      }
+    }
+  },
+  "components" : {
+    "schemas" : {
+      "AdminIdentity" : {
+        "type" : "object",
+        "properties" : {
+          "role" : {
+            "type" : "string",
+            "enum" : [ "ADMIN", "TENANT_OWNER" ]
+          },
+          "tenantId" : {
+            "type" : "string",
+            "format" : "uuid"
+          },
+          "username" : {
+            "type" : "string"
+          }
+        },
+        "required" : [ "role", "username" ]
+      },
+      "Current" : {
+        "type" : "object",
+        "properties" : {
+          "csrfToken" : {
+            "type" : "string"
+          },
+          "expiresAt" : {
+            "type" : "string",
+            "format" : "date-time"
+          },
+          "identity" : {
+            "$ref" : "#/components/schemas/AdminIdentity"
+          }
+        },
+        "required" : [ "csrfToken", "expiresAt", "identity" ]
+      },
+      "Failure" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string",
+            "enum" : [ "INVALID_REQUEST", "UNSUPPORTED_CONVERSION", "CONTEXT_LENGTH_EXCEEDED", "GUARDRAIL_BLOCKED", "AUTHENTICATION_FAILED", "KEY_EXPIRED", "KEY_DISABLED", "QUOTA_EXHAUSTED", "PERMISSION_DENIED", "MODEL_NOT_FOUND", "PAYLOAD_TOO_LARGE", "RPM_LIMIT_EXCEEDED", "TPM_LIMIT_EXCEEDED", "UPSTREAM_REJECTED", "UPSTREAM_ERROR", "UPSTREAM_UNAVAILABLE", "UPSTREAM_TIMEOUT", "PROTOCOL_CONVERSION_ERROR", "DEPENDENCY_UNAVAILABLE", "INTERNAL_ERROR" ]
+          },
+          "details" : {
+            "type" : "object",
+            "additionalProperties" : {
+              "type" : "string"
+            }
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "details", "message", "requestId" ]
+      },
+      "LoggedOut" : {
+        "type" : "object",
+        "properties" : {
+          "loggedOut" : {
+            "type" : "boolean"
+          }
+        },
+        "required" : [ "loggedOut" ]
+      },
+      "Login" : {
+        "type" : "object",
+        "additionalProperties" : false,
+        "properties" : {
+          "password" : {
+            "type" : "string",
+            "format" : "password",
+            "maxLength" : 256,
+            "minLength" : 1,
+            "writeOnly" : true
+          },
+          "username" : {
+            "type" : "string",
+            "pattern" : "^[A-Za-z0-9_.@-]{1,64}$"
+          }
+        },
+        "required" : [ "password", "username" ]
+      },
+      "SuccessCurrent" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/Current"
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "data", "message", "requestId" ]
+      },
+      "SuccessLoggedOut" : {
+        "type" : "object",
+        "properties" : {
+          "code" : {
+            "type" : "string"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/LoggedOut"
+          },
+          "message" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string",
+            "format" : "uuid"
+          }
+        },
+        "required" : [ "code", "data", "message", "requestId" ]
+      }
+    },
+    "securitySchemes" : {
+      "adminSession" : {
+        "in" : "cookie",
+        "name" : "__Host-penstock-admin",
+        "type" : "apiKey"
+      }
+    }
+  }
+}

@@ -60,6 +60,9 @@ class ApplicationSmokeTest {
             for (var path : new String[]{"/admin/api/v1/channels", "/v1/models", "/actuator/env", "/actuator/configprops"}) {
                 client.get().uri(path).exchange().expectStatus().is4xxClientError().expectBody().returnResult();
             }
+            client.get().uri("/admin/api/v1/auth/me").exchange().expectStatus().is4xxClientError().expectBody().returnResult();
+            client.post().uri("/admin/api/v1/auth/login").header("X-CSRF-Token", "login")
+                    .bodyValue("{}").exchange().expectStatus().isForbidden().expectBody().returnResult();
             client.post().uri("/v1/chat/completions").bodyValue("{}")
                     .exchange().expectStatus().isForbidden().expectBody().returnResult();
         }

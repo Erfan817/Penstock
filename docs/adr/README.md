@@ -23,6 +23,7 @@
 | [0015](./0015-persistent-virtual-key-component.md) | 持久 Virtual Key 先交付独立鉴权组件 | Accepted，未接入 HTTP | 2026-12-24 |
 | [0016](./0016-nonstreaming-billed-coordination.md) | 非流式收费先交付内部单次调用编排 | Accepted，未接入 HTTP | 2026-12-24 |
 | [0017](./0017-bounded-redis-rate-limits.md) | Redis 限流使用有界秒桶与失败拒绝 | Accepted，独立组件，未接入 HTTP | 2026-12-24 |
+| [0018](./0018-admin-session-boundary.md) | 单实例管理登录与离线 OpenAPI | Proposed，默认关闭 | 2026-12-31 |
 
 ## 模板
 
