@@ -82,6 +82,7 @@ flowchart LR
 | [09 M0 工程说明](./docs/09-development-baseline.md) | M0 交付范围与历史验收记录 | 后端 / QA |
 | [10 MVP 增量交付](./docs/10-mvp-progress.md) | 当前 MVP 增量、验证结果与未交付边界 | 后端 / QA |
 | [11 Java 全栈开发路线](./docs/11-fullstack-development-roadmap.md) | 全栈技术基线、阶段路线、验收点与作品集呈现 | 全体开发者 |
+| [12 并行开发与交付规范](./docs/12-collaboration.md) | 任务分工、变更审查、CI 验收与交接 | 全体开发者 |
 | [术语表](./docs/GLOSSARY.md) | 统一术语与缩写 | 所有人 |
 | [架构决策记录 (ADR)](./docs/adr/README.md) | 关键选型的背景、决策与取舍 | 架构 / 评审 |
 
