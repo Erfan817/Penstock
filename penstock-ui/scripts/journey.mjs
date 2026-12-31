@@ -1,24 +1,25 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
+import { checkCatalog } from './catalog-journey.mjs'
 
-export async function run(page, { admin, owner, tenantId }) {
+export async function run(page, { admin, owner, tenantId, emptyCatalog }) {
   page.setDefaultTimeout(6000)
   const button = name => page.getByRole('button', { name, exact: true })
   const link = name => page.getByRole('link', { name, exact: true })
   const visible = text => page.getByText(text, { exact: true }).first().waitFor()
   const screenshot = async name => {
-    if (process.env.UI_SCREENSHOTS) await page.screenshot({ path: join(process.env.UI_SCREENSHOTS, `${name}.png`) })
+    if (process.env.UI_SCREENSHOTS) await page.screenshot({ path: join(process.env.UI_SCREENSHOTS, `${name}.png`), animations: 'disabled' })
   }
   const errors = []
   page.on('pageerror', error => errors.push(error.name))
   page.on('console', message => {
     if (/Content Security Policy/i.test(message.text())) errors.push('CSP')
   })
-  async function login(username, password) {
-    await page.getByLabel('用户名').fill(username)
-    await page.getByLabel('密码', { exact: true }).fill(password)
-    const response = page.waitForResponse('**/auth/login')
-    await button('登录').click()
+  async function login(username, password, target = page) {
+    await target.getByLabel('用户名').fill(username)
+    await target.getByLabel('密码', { exact: true }).fill(password).catch(() => { throw new Error('密码输入失败') })
+    const response = target.waitForResponse('**/auth/login')
+    await target.getByRole('button', { name: '登录', exact: true }).click()
     return (await response).status()
   }
   async function checkSession(role) {
@@ -30,6 +31,21 @@ export async function run(page, { admin, owner, tenantId }) {
     assert.deepEqual(await page.evaluate(() => Object.keys(globalThis.sessionStorage)), [])
     assert.ok(await page.evaluate(() => Object.keys(globalThis.localStorage).every(key => key === 'theme')))
     assert.ok(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth))
+  }
+  if (emptyCatalog) {
+    await page.goto('/login')
+    assert.equal(await login('demo-admin', admin), 200)
+    await link('模型与渠道').click()
+    await visible('启动快照中暂无模型，请核对当前实例的启动配置。')
+    await screenshot('catalog-empty')
+    await button('渠道').click()
+    await visible('启动快照中暂无渠道，请核对当前实例的启动配置。')
+    assert.equal(await button('详情').count(), 0)
+    await button('退出登录').click()
+    await visible('已安全退出。')
+    assert.deepEqual(errors, [])
+    console.info('Catalog: disabled gateway returned empty model and channel lists')
+    return
   }
   await page.goto('/platform')
   await page.waitForURL('**/login')
@@ -46,6 +62,7 @@ export async function run(page, { admin, owner, tenantId }) {
   await visible('全局管理权限')
   await page.reload()
   await visible('全局管理权限')
+  await checkCatalog(page, { screenshot, button, visible, link })
   await page.goto('/tenant')
   await visible('403')
   await page.goto('/not-a-page')
@@ -65,6 +82,7 @@ export async function run(page, { admin, owner, tenantId }) {
   await checkSession('TENANT_OWNER')
   await button('展开导航').click()
   assert.equal(await link('平台访问范围').count(), 0)
+  assert.equal(await link('模型与渠道').count(), 0)
   await link('我的租户').click()
   await visible(tenantId)
   await page.reload()
@@ -73,6 +91,9 @@ export async function run(page, { admin, owner, tenantId }) {
   await screenshot('mobile-tenant')
   await page.goto('/platform')
   await visible('403')
+  await page.goto('/routing?role=ADMIN')
+  await visible('403')
+  assert.equal(await page.evaluate(async () => (await fetch('/admin/api/v1/channels')).status), 403)
   await link('返回当前会话').click()
   // A second tab revokes the real server session. The original tab must react to 401.
   const second = await page.context().newPage()
@@ -88,12 +109,48 @@ export async function run(page, { admin, owner, tenantId }) {
   await visible('已安全退出。')
   console.info('TENANT_OWNER: mobile, theme, scope, reload, 403, invalidation and logout passed')
 
+  await page.goto('/routing')
+  await page.waitForURL('**/login')
+  for (const status of [401, 403]) {
+    assert.equal(await login('demo-admin', admin), 200)
+    await button('展开导航').click()
+    await link('模型与渠道').click()
+    await visible('atlas/chat')
+    const other = await page.context().newPage()
+    await other.goto('/')
+    await other.getByRole('button', { name: '退出登录' }).click()
+    await other.getByText('已安全退出。').waitFor()
+    if (status === 403) assert.equal(await login('demo-owner', owner, other), 200)
+    const response = page.waitForResponse('**/logical-models/*')
+    await button('详情').first().click()
+    assert.equal((await response).status(), status)
+    if (status === 401) await visible('会话已失效，请重新登录。')
+    else {
+      await visible('403')
+      await visible('demo-owner')
+      await button('展开导航').click()
+      assert.equal(await link('模型与渠道').count(), 0)
+    }
+    assert.equal(await page.getByText('atlas/chat').count(), 0)
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await other.close()
+    if (status === 403) {
+      await button('退出登录').click()
+      await visible('已安全退出。')
+    }
+  }
+  console.info('Catalog: live 401 and role change to TENANT_OWNER (403) discard prior data')
+
   // Advance only the browser clock. The JAR still enforces its own unchanged TTL.
   await page.clock.install()
   assert.equal(await login('demo-admin', admin), 200)
   await checkSession('ADMIN')
+  await button('展开导航').click()
+  await link('模型与渠道').click()
+  await visible('atlas/chat')
   await page.clock.fastForward(31 * 60 * 1000)
   await visible('会话已过期，请重新登录。')
+  assert.equal(await page.getByText('atlas/chat').count(), 0)
   assert.deepEqual(errors, [])
   console.info('Client-side expiry at the absolute deadline passed')
 }

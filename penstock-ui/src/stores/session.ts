@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, shallowRef } from 'vue'
-import { AuthError, createAuth, describe, type Credentials, type Session } from '../api/auth'
+import { createAuth, type Credentials, type Session } from '../api/auth'
+import { AdminError, describe } from '../api/admin'
 
 export const useSession = defineStore('session', () => {
   const auth = createAuth()
@@ -28,6 +29,10 @@ export const useSession = defineStore('session', () => {
     }
   }
 
+  function invalidate() {
+    if (current.value) clear('会话已失效，请重新登录。')
+  }
+
   function enter(session: Session) {
     clearTimeout(timer)
     current.value = session
@@ -41,8 +46,14 @@ export const useSession = defineStore('session', () => {
     if (busy.value) return
     error.value = ''
     busy.value = true
-    restoring = auth.me().then(enter).catch((cause) => {
-      if (cause instanceof AuthError && cause.status === 401) {
+    const previous = current.value
+    restoring = auth.me().then(session => {
+      // An expired or rejected session must not be revived by an earlier /me response.
+      if (current.value !== previous) auth.clear()
+      else enter(session)
+    }).catch((cause) => {
+      if (current.value !== previous) return
+      if (cause instanceof AdminError && cause.status === 401) {
         clear(current.value ? '会话已失效，请重新登录。' : '')
       } else {
         clear('')
@@ -65,7 +76,7 @@ export const useSession = defineStore('session', () => {
       enter(await auth.login(credentials))
     } catch (cause) {
       error.value = describe(cause)
-      if (cause instanceof AuthError && cause.retryAfter) retryAt.value = Date.now() + cause.retryAfter * 1000
+      if (cause instanceof AdminError && cause.retryAfter) retryAt.value = Date.now() + cause.retryAfter * 1000
     } finally {
       busy.value = false
     }
@@ -79,12 +90,12 @@ export const useSession = defineStore('session', () => {
       await auth.logout()
       clear('已安全退出。')
     } catch (cause) {
-      if (cause instanceof AuthError && cause.status === 401) clear('会话已失效，请重新登录。')
+      if (cause instanceof AdminError && cause.status === 401) invalidate()
       else if (current.value) error.value = `未能确认退出。${describe(cause)}`
     } finally {
       busy.value = false
     }
   }
 
-  return { current, ready, restoreFailed, busy, error, notice, retryAt, restore, login, logout, expire }
+  return { current, ready, restoreFailed, busy, error, notice, retryAt, restore, login, logout, expire, invalidate }
 })

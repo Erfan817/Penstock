@@ -4,14 +4,17 @@ import { argon2Sync, createHash, randomBytes, randomUUID, X509Certificate } from
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
 import { createServer } from 'node:https'
+import { createServer as createTcpServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { stdin, stdout } from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
+import { allowAdminRequest, developmentGateway } from './catalog-demo.mjs'
 
 const testing = process.argv.includes('--test')
+const emptyCatalog = testing && process.argv.includes('--empty-catalog')
 const host = '127.0.0.1'
 const jar = '../penstock-bootstrap/target/penstock-bootstrap-0.1.0-SNAPSHOT.jar'
 const assets = new Map([['/index.html', readFileSync('dist/index.html')]])
@@ -81,7 +84,11 @@ const server = createServer(tls, (req, res) => {
   res.setHeader('X-Frame-Options', 'DENY')
   res.setHeader('X-Content-Type-Options', 'nosniff')
   if (req.headers.host !== `${host}:${server.address().port}`) return res.writeHead(400).end()
-  if (/^\/admin\/api\/v1\/auth\/(login|me|logout)$/.test(path)) {
+  if (allowAdminRequest(req.method, path)) {
+    if ((req.headers.origin && req.headers.origin !== `https://${req.headers.host}`)
+      || (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site']))) {
+      return res.writeHead(403).end()
+    }
     if (!port) return res.writeHead(503).end()
     const upstream = request({ host, port, path, method: req.method, headers: req.headers, timeout: 11_000 }, reply => {
       res.writeHead(reply.statusCode, reply.headers)
@@ -92,7 +99,7 @@ const server = createServer(tls, (req, res) => {
     req.pipe(upstream)
     return
   }
-  if (req.method !== 'GET' || path.startsWith('/admin/')) return res.writeHead(404).end()
+  if (req.method !== 'GET' || path.startsWith('/admin/') || path.startsWith('/v1/')) return res.writeHead(404).end()
   const file = path.startsWith('/assets/') ? path : '/index.html'
   const data = assets.get(file)
   if (!data) return res.writeHead(404).end()
@@ -100,11 +107,14 @@ const server = createServer(tls, (req, res) => {
   res.end(data)
 })
 
-async function startJar(origin, accounts) {
-  const java = spawn('java', ['-jar', jar, '--server.port=0', '--management.server.port=0',
-    `--server.address=${host}`, `--management.server.address=${host}`, '--penstock.gateway.development-enabled=false'], {
-    env: { ...process.env, PENSTOCK_ADMIN_ORIGIN: origin, PENSTOCK_ADMIN_ACCOUNTS: JSON.stringify(accounts), PENSTOCK_ADMIN_ENABLED: 'true' },
-    stdio: ['ignore', 'pipe', 'inherit'],
+async function startJar(origin, accounts, gateway) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(PENSTOCK_|SPRING_)/i.test(key)))
+  const java = spawn('java', ['-jar', jar, '--spring.config.location=classpath:/application.yml',
+    '--server.port=0', '--management.server.port=0',
+    `--server.address=${host}`, `--management.server.address=${host}`], {
+    env: { ...env, PENSTOCK_ADMIN_ORIGIN: origin, PENSTOCK_ADMIN_ACCOUNTS: JSON.stringify(accounts),
+      PENSTOCK_ADMIN_ENABLED: 'true', SPRING_APPLICATION_JSON: JSON.stringify({ penstock: { gateway } }) },
+    stdio: ['ignore', 'pipe', 'ignore'],
   })
   process.once('exit', () => java.kill())
   java.once('exit', () => { port = undefined })
@@ -132,6 +142,11 @@ const admin = await password('demo-admin')
 const owner = await password('demo-owner')
 if (admin === owner) throw new Error('请为两个角色设置不同的临时密码。')
 const tenantId = randomUUID()
+// Even a single connection to any configured channel fails the journey.
+let connections = 0
+const sink = createTcpServer(socket => { connections++; socket.destroy() })
+sink.listen(0, host)
+await once(sink, 'listening')
 server.listen(0, host)
 await once(server, 'listening')
 const origin = `https://${host}:${server.address().port}`
@@ -140,14 +155,14 @@ try {
   java = await startJar(origin, [
     { username: 'demo-admin', role: 'ADMIN', passwordHash: passwordHash(admin) },
     { username: 'demo-owner', role: 'TENANT_OWNER', tenantId, passwordHash: passwordHash(owner) },
-  ])
+  ], emptyCatalog ? { 'development-enabled': false } : developmentGateway(`http://${host}:${sink.address().port}`))
   browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined, headless: testing,
     args: [`--ignore-certificate-errors-spki-list=${tls.pin}`] })
   const context = await browser.newContext({ baseURL: origin, locale: 'zh-CN', colorScheme: 'light' })
   const page = await context.newPage()
   if (testing) {
     const { run } = await import('./journey.mjs')
-    await run(page, { admin, owner, tenantId })
+    await run(page, { admin, owner, tenantId, emptyCatalog })
   } else {
     console.info('请在独立浏览器窗口登录 demo-admin 或 demo-owner。关闭窗口结束演示。')
     await page.goto('/')
@@ -157,4 +172,7 @@ try {
   await browser?.close()
   server.close()
   java?.kill()
+  sink.close()
 }
+if (connections) throw new Error('目录浏览触发了上游连接。')
+console.info('Catalog: 0 upstream connections')

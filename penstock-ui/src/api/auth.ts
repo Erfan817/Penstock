@@ -2,6 +2,7 @@ import type {
   AdminLoginData, AdminLoginResponse, AdminLogoutData, AdminLogoutResponse,
   AdminMeData, AdminMeResponse, Current, Failure,
 } from './generated'
+import { AdminError, adminRequest } from './admin'
 
 const login: AdminLoginData['url'] = '/admin/api/v1/auth/login'
 const me: AdminMeData['url'] = '/admin/api/v1/auth/me'
@@ -18,42 +19,16 @@ const messages: Partial<Record<Failure['code'], string>> = {
   RPM_LIMIT_EXCEEDED: '登录过于频繁，请稍后再试。',
 }
 
-export class AuthError extends Error {
-  constructor(readonly status: number, message: string, readonly retryAfter = 0) {
-    super(message)
-  }
-}
-
-export function describe(error: unknown) {
-  return error instanceof AuthError ? error.message : '无法连接管理服务，请检查网络后重试。'
-}
-
 async function request<T>(path: typeof me | typeof login | typeof logout, token?: string, body?: Credentials) {
-  if (location.protocol !== 'https:') throw new AuthError(0, '请使用 HTTPS 地址访问控制台。')
-  const headers = new Headers({ Accept: 'application/json' })
+  const headers = new Headers()
   if (path !== me) {
-    if (!token) throw new AuthError(401, '会话已失效。')
+    if (!token) throw new AdminError(401, '会话已失效。')
     headers.set('X-CSRF-Token', token)
   }
   if (body) headers.set('Content-Type', 'application/json')
-  const response = await fetch(path, {
+  return adminRequest<T>(path, messages, {
     method: path === me ? 'GET' : 'POST', headers, body: JSON.stringify(body),
-    mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-    signal: AbortSignal.timeout(10_000),
   })
-  if (!response.ok) {
-    const failure: Failure | null = await response.json().catch(() => null)
-    const seconds = Number(response.headers.get('Retry-After'))
-    const wait = response.status === 429 && Number.isSafeInteger(seconds) && seconds > 0 ? seconds : 0
-    // Never display a proxy error body, unrecognised code or server-supplied message.
-    if (failure && Object.hasOwn(messages, failure.code)) {
-      throw new AuthError(response.status, `${messages[failure.code]} (${failure.code})`, wait)
-    }
-    throw new AuthError(response.status, `管理服务请求失败，请稍后重试。 (HTTP ${response.status})`, wait)
-  }
-  const result: T & { code: string } = await response.json()
-  if (result.code !== 'OK') throw new AuthError(0, '管理服务响应异常，请刷新页面。')
-  return result
 }
 
 export function createAuth() {
@@ -63,7 +38,7 @@ export function createAuth() {
     const validRole = identity?.role === 'ADMIN' ? identity.tenantId == null
       : identity?.role === 'TENANT_OWNER' && !!identity.tenantId
     if (!validRole || !identity.username || !csrfToken || !Number.isFinite(Date.parse(expiresAt))) {
-      throw new AuthError(0, '会话信息不完整，请刷新页面。')
+      throw new AdminError(0, '会话信息不完整，请刷新页面。')
     }
     csrf = csrfToken
     return { identity, expiresAt }
@@ -78,7 +53,7 @@ export function createAuth() {
     },
     async logout() {
       const result = await request<AdminLogoutResponse>(logout, csrf)
-      if (result.data.loggedOut !== true) throw new AuthError(0, '退出未确认，请重试。')
+      if (result.data.loggedOut !== true) throw new AdminError(0, '退出未确认，请重试。')
     },
     clear() { csrf = undefined },
   }
