@@ -18,11 +18,13 @@
 | 08 | [同类项目参考与借鉴记录](./08-reference-projects.md) | Draft v0.2 | New API、Sub2API、One API、One Hub、LiteLLM、Bifrost 对照与优化顺序，既有架构参考 |
 | 09 | [M0 工程说明](./09-development-baseline.md) | 本地与远程基线已验证 | M0 交付范围与历史验收 |
 | 10 | [MVP 增量交付](./10-mvp-progress.md) | 开发中 | 文本链路、独立持久账务、当前测试和未交付边界 |
-| 11 | [Java 全栈开发路线](./11-fullstack-development-roadmap.md) | Draft v0.2 | 全栈技术基线、阶段路线、验收点与作品集呈现 |
+| 11 | [Java 全栈开发路线](./11-fullstack-development-roadmap.md) | Draft v0.3 | 全栈技术基线、阶段路线、验收点、作品集与多 Agent 分支分工 |
 | — | [术语表](./GLOSSARY.md) | 生效 | 中英文术语与缩写统一口径 |
 | ADR | [架构决策记录](./adr/README.md) | 生效 | 关键选型的背景、决策、后果与替代方案 |
 
 ## 2. 推荐阅读路径
+
+- **多 Agent 协作**：[模块边界与 Git 工作流](../AGENT.md) → [分支分工、依赖与交接](./11-fullstack-development-roadmap.md#7-多-agent-分支分工) → 核对当前分支、工作树和 PR
 
 - **首次了解项目**：`README.md` → `11-fullstack-development-roadmap.md` → `01-functional-requirements.md` §1.4（阶段边界）→ `02-technical-design.md` §1–§3 → 对应 ADR
 - **后端开发**：`AGENT.md` → `11-fullstack-development-roadmap.md` 对应阶段 → `02-technical-design.md` → `05-data-model.md` → `07-testing-strategy.md`

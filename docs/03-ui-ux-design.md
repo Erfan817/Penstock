@@ -1,7 +1,7 @@
 # Penstock 管理控制台 UI/UX 设计规范
 
 > 状态：Draft · 版本：v0.3 · 更新：2026-12-31
-> 技术栈：Vue 3 + TypeScript + Vite + Tailwind CSS + Naive UI（或 Element Plus）+ ECharts + Pinia + Vue Router
+> 技术栈：Vue 3 + TypeScript + Vite + Vue Router + Pinia；UI 组件库在首个前端增量中从 Naive UI / Element Plus 选定其一，图表使用 ECharts。
 > 接口契约：以 `04-api-design.md` §5 及 OpenAPI 为准，前端通过 `openapi-typescript` 生成类型。
 
 ---
