@@ -584,6 +584,10 @@ ADR-0017 的当前组件只实现每 Key 的独立 RPM 与 TPM，不自动装配
 3. **统一预留口径**。按 `inputTokenLimit + request.maxTokens()` 做 TPM 准入，随后将同一对计数分别传给 PostgreSQL 预扣。两个 Redis 操作各自原子，已准入的窗口用量不因下游失败而补偿。不得把限额检查包进数据库事务。
 4. **固定价格与派发**。`prepare` 绑定渠道、价格版本与单价，后续变价不重算在途请求。`dispatch` 成功提交后才允许单次传输。最终证据、结算和未知状态沿用 §7.3；开发入口保持未计费。
 
+#### 7.2.2 收费入口的模块边界
+
+[ADR-0019](./adr/0019-billed-http-boundary.md) 定义待装配的 `BilledChatCompletion` SPI。core 负责解析协议、校验单个收费请求号及输出安全错误，bootstrap 将 JDK Flow 边界适配到 governance，后者保留身份校验和事务所有权。`GatewayException` 可携带本地 RPM/TPM 等待秒数，不包含存储异常、凭据或上游响应。收费请求号不是追踪 ID，冲突不回放、不重发。详见 [API 契约](./04-api-design.md#收费请求契约)。
+
 ### 7.3 持久预扣与结算状态机
 
 本节到 §7.6 的原 Redis 账务设计已被 Accepted 的 ADR-0012 取代，以下旧状态图、Reserve/Reconcile 伪代码及旧指标仅供理解历史方案，已废止，不能作为收费实现依据。当前组件使用 PostgreSQL `billing.account`、`billing.request`、`billing.checkpoint`、`billing.credit` 和 `billing.event`，通过 R2DBC 调用数据库事务函数，不依赖 Redis 保存财务事实。开发调用入口仍未接入账务。

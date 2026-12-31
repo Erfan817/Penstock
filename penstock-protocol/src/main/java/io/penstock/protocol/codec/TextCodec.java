@@ -295,7 +295,7 @@ abstract class TextCodec implements ProtocolCodec {
 
     private static String errorType(GatewayErrorCode code, boolean openAi) {
         return switch (code.httpStatus()) {
-            case 400, 413 -> "invalid_request_error";
+            case 400, 409, 413 -> "invalid_request_error";
             case 401 -> "authentication_error";
             case 402, 403 -> "permission_error";
             case 404 -> "not_found_error";

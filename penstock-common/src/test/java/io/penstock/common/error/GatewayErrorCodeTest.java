@@ -19,6 +19,7 @@ class GatewayErrorCodeTest {
         "QUOTA_EXHAUSTED,402,Insufficient quota",
         "PERMISSION_DENIED,403,Model not allowed for this key",
         "MODEL_NOT_FOUND,404,Model not found",
+        "BILLING_REQUEST_CONFLICT,409,Billing request already exists",
         "PAYLOAD_TOO_LARGE,413,Payload too large",
         "RPM_LIMIT_EXCEEDED,429,RPM limit exceeded",
         "TPM_LIMIT_EXCEEDED,429,TPM limit exceeded",

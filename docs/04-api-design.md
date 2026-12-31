@@ -29,7 +29,15 @@
 
 当前限制包括 Anthropic message_start 在未知 usage 时省略该字段，最终 message_delta 补已知计数，不承诺严格依赖初始 usage 的 SDK 兼容。OpenAI 流式上游必须支持 stream_options.include_usage，暂不对该字段执行自动降级重试。当前不主动生成 SSE 心跳。缺省首字 5 秒、空闲 15 秒和总时长 300 秒，错误在首帧前返回协议 JSON 状态，提交后 Anthropic 输出 error 事件，OpenAI 结束异常流，不伪造成功结束标记。
 
-独立持久 Virtual Key 与内部非流式收费编排已提供组件实现，尚未装配到这些端点。内部编排拒绝流式请求，对重复租户请求号返回安全失败且不再次调用上游，缺失或超出预扣上限的 usage 不返回成功。该行为尚未形成收费 HTTP 请求号、状态查询或冲突响应契约，不能据此通过开发端点收费。独立 Redis 限流组件返回 allowed 和重试秒数，尚未接入端点，不表示这些端点已有 RPM/TPM 保护或实际 Retry-After 头。开发配置和独立 JAR 验证见运维手册 §3.6。
+开发入口不收费，不提供 RPM/TPM 保护。开发配置和独立 JAR 验证见运维手册 §3.6。
+
+### 收费请求契约
+
+以下是 [ADR-0019](./adr/0019-billed-http-boundary.md) 的目标契约，尚未装配。收费模式须显式启用，与开发模式互斥。仅接受 `POST /v1/chat/completions` 和 `POST /v1/messages` 的非流式文本请求，使用对应协议的持久 Virtual Key。`stream: true` 返回 `400 UNSUPPORTED_CONVERSION`。
+
+- 每个新操作由客户端生成随机 UUIDv4，使用单个 `Idempotency-Key` 头（小写、带连字符的标准形式）。缺失、重复或格式不符返回 `400 INVALID_REQUEST`。重试复用原值，不能用 `x-request-id` 或 `traceparent` 代替。
+- 每次尝试独立鉴权和限流。准入后若同租户请求号已持久占用，即使参数不同也返回 `409 BILLING_REQUEST_CONFLICT`，不重发、不回放、不披露原请求状态。预扣前被拒绝不会占号。超时、断线或冲突均不能据此判定是否扣费；换号是新操作。未提供请求状态查询。
+- 本地 RPM/TPM 超限返回 `429` 和 `Retry-After`（Redis 计算的整秒数，1–61）。单次预留超过策略上限时需调整请求，等待本身不能保证放行。余额不足返回 `402`，依赖故障拒绝。已派发后不切换上游；无完整可信用量时不返回成功。
 
 ---
 
@@ -88,6 +96,7 @@
 | `QUOTA_EXHAUSTED` | 402 | Insufficient quota | 余额不足以完成预扣 |
 | `PERMISSION_DENIED` | 403 | Model not allowed for this key | 模型不在白名单或端点无权限 |
 | `MODEL_NOT_FOUND` | 404 | Model not found | 逻辑模型不存在或未启用 |
+| `BILLING_REQUEST_CONFLICT` | 409 | Billing request already exists | 收费预扣确认同租户请求号已存在，两种文本协议均使用 `invalid_request_error` |
 | `PAYLOAD_TOO_LARGE` | 413 | Payload too large | 请求体或 SSE 行超限 |
 | `RPM_LIMIT_EXCEEDED` | 429 | RPM limit exceeded | RPM 超限 |
 | `TPM_LIMIT_EXCEEDED` | 429 | TPM limit exceeded | TPM 超限 |
@@ -116,7 +125,7 @@
 }
 ```
 
-`type` 映射：`invalid_request_error`（400/413）、`authentication_error`（401）、`permission_error`（402/403）、`not_found_error`（404）、`rate_limit_error`（429）、`server_error`（5xx）。
+`type` 映射：`invalid_request_error`（400/409/413）、`authentication_error`（401）、`permission_error`（402/403）、`not_found_error`（404）、`rate_limit_error`（429）、`server_error`（5xx）。
 
 **Anthropic 格式**
 
