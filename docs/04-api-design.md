@@ -1,6 +1,6 @@
 # Penstock API 设计规范
 
-> 状态：Draft · 版本：v0.2 · 更新：2026-12-22
+> 状态：Draft · 版本：v0.3 · 更新：2026-12-31
 > 本文档定义数据面（`/v1/**`、`/v1beta/**`、`/mcp/**`）与管理面（`/admin/api/v1/**`）的接口契约。实现与前端类型以本文档与 OpenAPI 为准。
 
 ---
@@ -41,7 +41,7 @@
 | :--- | :--- | :--- |
 | `POST` | `/v1/chat/completions` | 聊天补全，支持 `stream=true`；认证 `Authorization: Bearer sk-pen-...` |
 | `POST` | `/v1/embeddings` | 文本向量，非流式 |
-| `GET` | `/v1/models` | 返回当前 Key 可见的逻辑模型列表（OpenAI `list` 格式） |
+| `GET` | `/v1/models` | 返回当前 Key 可见的逻辑模型列表（OpenAI `list` 格式）。生产目标按技术设计 §6.6 过滤并去重，不返回物理渠道、价格或健康状态 |
 
 ### 2.2 Anthropic 兼容
 
@@ -224,6 +224,14 @@
 | 统计 | `GET /stats/overview`、`GET /stats/timeseries`、`GET /stats/channels-health` | 大盘数据 |
 | Playground | `POST /playground/chat`、`POST /playground/embeddings` | 后端代理调用数据面并返回 SSE/JSON |
 | 系统 | `GET /system/nodes`、`GET /system/config-version`、`POST /system/config-sync` | 节点与配置同步状态 |
+
+#### 5.3.1 路由诊断的权限与副作用（提案）
+
+以下约束供后续 OpenAPI 评审使用，不增加已开放的 HTTP 端点。关联 FR-6.1、FR-6.4 与[技术设计 §6.6](./02-technical-design.md#66-模型目录路由预览与真实探测)。
+
+- 路由预览仅限 `ADMIN`。输入只引用配置及能力条件，禁止提交自定义 URL、凭据、Prompt 或指定真实调用要使用的渠道。预览的端点与字段待 OpenAPI 定稿。
+- `POST /channels/{id}/test` 仅限 `ADMIN`。测试指定已保存渠道，记录操作者和结果，不允许失败后改测备用渠道。对该操作独立限流，探测状态不授予业务调用权限。
+- `/audit/usage` 的列表、详情、导出使用相同的服务端租户约束与字段裁剪。按内部请求号关联，调用方提供的 `x-request-id` 不能单独作为查询凭据。`TENANT_OWNER` 不得获取其他租户的记录、物理渠道或上游原始报错。
 
 ### 5.4 关键请求/响应示例
 

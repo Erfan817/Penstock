@@ -8,17 +8,17 @@
 | :--- | :--- | :--- | :--- |
 | — | [README.md](../README.md) | 生效 | 项目概览、架构总览图、快速开始、路线图 |
 | — | [AGENT.md](../AGENT.md) | 生效 | 多 Agent 分工边界、编码红线、提交与质量门禁 |
-| 01 | [功能需求规格说明书 (PRD)](./01-functional-requirements.md) | Draft v0.2 | MVP 分层、角色与用例、带编号的需求与验收标准、非目标、指标定义 |
-| 02 | [技术方案设计](./02-technical-design.md) | Draft v0.2 | 架构视图、请求生命周期、并发模型、协议/路由/治理/MCP/缓存设计、故障矩阵 |
-| 03 | [管理控制台 UI/UX 设计](./03-ui-ux-design.md) | Draft v0.2 | 信息架构、页面规范、设计令牌、组件与状态、可访问性 |
-| 04 | [API 设计规范](./04-api-design.md) | Draft v0.2 | 数据面端点、错误码、协议错误格式、SSE 约定、管理 API 概览 |
+| 01 | [功能需求规格说明书 (PRD)](./01-functional-requirements.md) | Draft v0.3 | MVP 分层、角色与用例、带编号的需求与验收标准、非目标、指标定义 |
+| 02 | [技术方案设计](./02-technical-design.md) | Draft v0.3 | 请求生命周期、协议、路由预览、可信限额、收费边界、MCP、缓存与故障矩阵 |
+| 03 | [管理控制台 UI/UX 设计](./03-ui-ux-design.md) | Draft v0.3 | 信息架构、页面规范、设计令牌、组件与状态、可访问性 |
+| 04 | [API 设计规范](./04-api-design.md) | Draft v0.3 | 数据面端点、错误码、协议错误格式、SSE 约定、管理 API 概览 |
 | 05 | [数据模型与 Redis 键空间](./05-data-model.md) | Draft v0.2 | PostgreSQL DDL 草案、索引/分区、Redis Key、Lua 脚本设计与待定账务/配置版本约束 |
 | 06 | [部署与运维手册](./06-deployment-operations.md) | Draft v0.2 | 本地编排、配置参考、默认超时/限额、优雅停机、SLO 与 Runbook |
-| 07 | [测试策略](./07-testing-strategy.md) | Draft v0.2 | 测试金字塔、工具链、泄漏/压测/混沌测试、CI 门禁 |
-| 08 | [同类项目参考与借鉴记录](./08-reference-projects.md) | Draft v0.1 | LiteLLM、Kong、Bifrost、Higress、Envoy Gateway 的参考边界与已采纳改进 |
+| 07 | [测试策略](./07-testing-strategy.md) | Draft v0.3 | 测试金字塔、工具链、中转站场景回归、泄漏/压测/混沌测试、CI 门禁 |
+| 08 | [同类项目参考与借鉴记录](./08-reference-projects.md) | Draft v0.2 | New API、Sub2API、One API、One Hub、LiteLLM、Bifrost 对照与优化顺序，既有架构参考 |
 | 09 | [M0 工程说明](./09-development-baseline.md) | 本地与远程基线已验证 | M0 交付范围与历史验收 |
 | 10 | [MVP 增量交付](./10-mvp-progress.md) | 开发中 | 文本链路、独立持久账务、当前测试和未交付边界 |
-| 11 | [Java 全栈开发路线](./11-fullstack-development-roadmap.md) | Draft v0.1 | 全栈技术基线、阶段路线、验收点与作品集呈现 |
+| 11 | [Java 全栈开发路线](./11-fullstack-development-roadmap.md) | Draft v0.2 | 全栈技术基线、阶段路线、验收点与作品集呈现 |
 | — | [术语表](./GLOSSARY.md) | 生效 | 中英文术语与缩写统一口径 |
 | ADR | [架构决策记录](./adr/README.md) | 生效 | 关键选型的背景、决策、后果与替代方案 |
 

@@ -1,6 +1,6 @@
 # Penstock 管理控制台 UI/UX 设计规范
 
-> 状态：Draft · 版本：v0.2 · 更新：2026-12-22
+> 状态：Draft · 版本：v0.3 · 更新：2026-12-31
 > 技术栈：Vue 3 + TypeScript + Vite + Tailwind CSS + Naive UI（或 Element Plus）+ ECharts + Pinia + Vue Router
 > 接口契约：以 `04-api-design.md` §5 及 OpenAPI 为准，前端通过 `openapi-typescript` 生成类型。
 
@@ -95,11 +95,12 @@ Penstock 管理控制台（`penstock-ui/`）面向平台管理员、租户负责
 
 - **交互亮点**：采用**主从联动视图**，直观呈现 `Category → Endpoint → Logical Model → Channel` 映射关系。
 - **Logical Model 列表**：展示路由策略标签（权重轮询 / 成本优先 / 最低延迟 EMA）、默认输出上限、语义缓存开关；支持 Fallback 优先级拖拽排序（按 `priority` 分组）。
+- **路由预览（提案）**。仅管理员可用。标明「数值越小越优先，权重仅在组内生效」，按组列出候选与排除原因。显示执行模式、版本和观察时间，配置变化后提示重新预览。收费模式仅列固定绑定。预览不发起上游调用。
 - **Channel 抽屉表单**：
   - Provider 选择（OpenAI / Anthropic / Gemini / DeepSeek）自动带出默认 Base URL 与协议适配器。
   - 敏感字段（Upstream API Key）默认掩码显示，仅支持重置；表单不回显明文。
   - 配置单价（每百万 Token，美元输入，前端换算 micros）、权重、优先级、TTFT/Idle 超时。
-  - 内置 **「连通性测试（Test Connection）」** 按钮：调用后端探测接口，展示真实首字延迟（TTFT ms）与返回状态，支持停止探测。
+  - **连通性测试**单独触发。执行前展示测试模型、协议、流式模式和可能产生的上游费用。执行后展示该组合的状态和实测延迟，无首字样本时显示「未测得」。支持停止探测。
 - 渠道状态列实时显示熔断状态与最近错误。
 
 ### 4.4 Virtual Keys & Quotas（密钥与额度管理）
@@ -127,6 +128,7 @@ Penstock 管理控制台（`penstock-ui/`）面向平台管理员、租户负责
 - **多维检索**：支持按 `TraceId`、`Virtual Key`、`Logical Model`、`Channel`、状态（成功 / Fallback / 拦截 / 限流 / 断流）、是否命中缓存、时间范围过滤。
 - **调用详情抽屉**：展示请求时间轴拆解（鉴权耗时 → 护栏耗时 → 缓存检索 → **TTFT** → 总流式耗时）、Token 明细（预扣 vs 实扣）、协议转换前后摘要（需脱敏）及 MCP 工具调用入参/出参审计。
 - **账单导出**：支持当前筛选条件导出 CSV（按权限与租户隔离）。
+- **失败定位（提案）**。按「准入 → 上游尝试 → 账务」分段。入口限流显示「未发往上游」，开发请求显示「未计费」，`UNKNOWN` 显示「费用待核实」及冻结额。缺少记录显示「暂无证据」，不能填成零费用。仅管理员可展开物理渠道和各次尝试，租户只能查看自身摘要。
 
 ### 4.8 Playground（多协议在线调试台）
 

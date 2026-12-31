@@ -78,7 +78,7 @@ flowchart LR
 | [05 数据模型与 Redis 键空间](./docs/05-data-model.md) | PostgreSQL 表结构、索引/分区、Redis Key 与 Lua 设计 | 后端 / DBA |
 | [06 部署与运维手册](./docs/06-deployment-operations.md) | 本地编排、配置参考、优雅停机、SLO 与运维 Runbook | SRE / 运维 |
 | [07 测试策略](./docs/07-testing-strategy.md) | 测试金字塔、泄漏/压测/混沌方案、CI 门禁 | QA / 后端 |
-| [08 同类项目参考](./docs/08-reference-projects.md) | 高 Star 网关项目的借鉴边界与已采纳改进 | 架构 / 研发 |
+| [08 同类项目参考](./docs/08-reference-projects.md) | New API、Sub2API 等中转站的路由、限额与审计设计对照及改进建议 | 架构 / 研发 |
 | [09 M0 工程说明](./docs/09-development-baseline.md) | M0 交付范围与历史验收记录 | 后端 / QA |
 | [10 MVP 增量交付](./docs/10-mvp-progress.md) | 当前 MVP 增量、验证结果与未交付边界 | 后端 / QA |
 | [11 Java 全栈开发路线](./docs/11-fullstack-development-roadmap.md) | 全栈技术基线、阶段路线、验收点与作品集呈现 | 全体开发者 |
