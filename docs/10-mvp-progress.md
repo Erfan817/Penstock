@@ -2,7 +2,7 @@
 
 更新于 2026-12-26，关联 MVP、FR-1、FR-2、FR-3.4、FR-3.5 和 NFR-3。完整 MVP 尚未完成，M1 与 M2 尚未开始。
 
-后续全栈路线与阶段验收条件见 [Java 全栈开发路线](./11-fullstack-development-roadmap.md)。
+后续开发阶段与验收条件见 [产品开发路线图](./11-fullstack-development-roadmap.md)。
 
 ## 已交付的文本链路
 
